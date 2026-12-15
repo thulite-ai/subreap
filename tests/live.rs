@@ -258,7 +258,10 @@ fn closed_stdio_orphan_is_caught_reported_killed_and_reaped() {
     );
     assert_eq!(field(l, "state"), "\"live\"");
     assert_eq!(field(l, "comm"), "\"sleep\"");
-    assert!(l.contains("\"cmdline\":\"sleep 30\""), "{l}");
+    assert!(
+        !l.contains("cmdline"),
+        "the default report leaves arguments out: {l}"
+    );
     assert_eq!(field(l, "terminated"), "true");
     assert_eq!(field(l, "wait_status"), "\"signaled 15\"");
     assert_eq!(number(&json, "survivors"), 0);
@@ -732,6 +735,73 @@ fn a_command_deadlocked_on_a_full_pipe_is_a_clean_timeout() {
     assert_eq!(number(&json, "survivors"), 0);
 }
 
+const SENTINEL: &str = "synthetic-private-arg-sentinel-9472";
+
+/// Human text and the JSON report, split so each can be checked on its own.
+fn split_report(out: &Output) -> (String, String) {
+    let text = stderr_text(out);
+    let json = report(out);
+    let human = text
+        .trim_end()
+        .strip_suffix(json.as_str())
+        .unwrap_or(&text)
+        .to_owned();
+    (human, json)
+}
+
+#[test]
+fn default_reports_omit_child_arguments_until_show_args() {
+    let dir = scratch("hide-args");
+    let pidfile = dir.join("pid");
+    let _guard = KillOnDrop(pidfile.clone());
+    // A one-command `sh -c` is often exec'd, which would drop the sentinel.
+    // The extra command keeps that shell alive, so its argv still holds it.
+    // `comm` is the short name and cannot contain the whole string.
+    let script = format!(
+        "( sh -c 'sleep 30; true' {SENTINEL} <&- >&- 2>&- & echo $! > \"$PIDFILE\" ); exit 0"
+    );
+    let (out, _) = run(
+        &["--json", "--kill-orphans", "--", "sh", "-c", &script],
+        &[("PIDFILE", &pidfile)],
+    );
+    let text = stderr_text(&out);
+    assert_eq!(out.status.code(), Some(64), "{text}");
+    let (human, json) = split_report(&out);
+    assert!(
+        !human.contains(SENTINEL),
+        "human report leaked argv:\n{human}"
+    );
+    assert!(!json.contains(SENTINEL), "JSON report leaked argv: {json}");
+    assert!(!json.contains("cmdline"), "{json}");
+    assert!(number(&json, "leaked_live") >= 1, "{json}");
+    assert!(json.contains("\"comm\":"), "{json}");
+    assert!(human.contains(" comm "), "{human}");
+    assert!(gone(pid_from(&pidfile)));
+
+    let (out, _) = run(
+        &[
+            "--json",
+            "--show-args",
+            "--kill-orphans",
+            "--",
+            "sh",
+            "-c",
+            &script,
+        ],
+        &[("PIDFILE", &pidfile)],
+    );
+    let text = stderr_text(&out);
+    assert_eq!(out.status.code(), Some(64), "{text}");
+    let (human, json) = split_report(&out);
+    assert!(
+        human.contains(SENTINEL),
+        "human report dropped argv:\n{human}"
+    );
+    assert!(json.contains(SENTINEL), "JSON report dropped argv: {json}");
+    assert!(json.contains("\"cmdline\":"), "{json}");
+    assert!(gone(pid_from(&pidfile)));
+}
+
 // ---- the command line ----
 
 #[test]
@@ -777,6 +847,7 @@ fn help_and_version_print_and_exit_0() {
     let help = String::from_utf8_lossy(&out.stdout);
     assert!(help.contains("EXIT CODES"));
     assert!(help.contains("--ignore-zombies"));
+    assert!(help.contains("--show-args"));
     let out = command(&["--version"]).output().expect("run");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),

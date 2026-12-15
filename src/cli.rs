@@ -27,6 +27,10 @@ OPTIONS
                          (or until the command exits), so a command that
                          writes more than a page stalls and a deadlock shows
     --json               print the report as one JSON line, last on stderr
+    --show-args          include each leftover process's command-line
+                         arguments in the report. Off by default: the report
+                         names pid, state, parent and the short executable
+                         name (`comm`) only
     --quiet              print nothing of subreap's own unless there is a
                          leak, a timeout or a failure
     -h, --help           print this help
@@ -59,6 +63,7 @@ pub(crate) struct Options {
     pub(crate) tiny_pipe: bool,
     pub(crate) pipe_delay_ms: u64,
     pub(crate) json: bool,
+    pub(crate) show_args: bool,
     pub(crate) quiet: bool,
     pub(crate) command: Vec<OsString>,
 }
@@ -74,6 +79,7 @@ impl Options {
             tiny_pipe: false,
             pipe_delay_ms: 0,
             json: false,
+            show_args: false,
             quiet: false,
             command: Vec::new(),
         }
@@ -118,6 +124,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, 
             "--ignore-zombies" => flag(name, inline.as_deref(), &mut opts.ignore_zombies)?,
             "--tiny-pipe" => flag(name, inline.as_deref(), &mut opts.tiny_pipe)?,
             "--json" => flag(name, inline.as_deref(), &mut opts.json)?,
+            "--show-args" => flag(name, inline.as_deref(), &mut opts.show_args)?,
             "--quiet" => flag(name, inline.as_deref(), &mut opts.quiet)?,
             "--grace-ms" => opts.grace_ms = number(name, &value(name, inline, &mut args)?)?,
             "--kill-wait-ms" => opts.kill_wait_ms = number(name, &value(name, inline, &mut args)?)?,
@@ -280,6 +287,17 @@ mod tests {
     fn ignore_zombies_is_a_plain_switch() {
         assert!(!run(&["--", "x"]).ignore_zombies);
         assert!(run(&["--ignore-zombies", "--", "x"]).ignore_zombies);
+    }
+
+    #[test]
+    fn show_args_is_off_unless_asked() {
+        assert!(!run(&["--", "x"]).show_args);
+        assert!(run(&["--show-args", "--", "x"]).show_args);
+        assert!(
+            parse_strs(&["--show-args=1", "--", "x"])
+                .unwrap_err()
+                .ends_with("takes no value")
+        );
     }
 
     #[test]

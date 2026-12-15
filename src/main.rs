@@ -64,10 +64,10 @@ fn run(opts: &Options) -> ExitCode {
             let code = report.exit_code();
             let clean = code == 0 && report.leaks.is_empty();
             if !(opts.quiet && clean) {
-                eprint!("{}", report.human());
+                eprint!("{}", report.human(opts.show_args));
             }
             if opts.json {
-                eprintln!("{}", report.json());
+                eprintln!("{}", report.json(opts.show_args));
             }
             ExitCode::from(code)
         }

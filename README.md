@@ -6,7 +6,7 @@ behind, including a process that closed stdin, stdout and stderr.
 ```console
 $ subreap --kill-orphans -- sh -c '( sleep 30 <&- >&- 2>&- & ); exit 0'
 subreap: LEAK: command exited 0 and left 1 live and 0 zombie descendant(s); reaped 1, killed 1, 0 still running; 21 ms
-subreap:   live pid 3799107 ppid 3799091 comm sleep cmdline sleep 30 [reaped: signaled 15]
+subreap:   live pid 3799107 ppid 3799091 comm sleep [reaped: signaled 15]
 $ echo $?
 64
 ```
@@ -85,8 +85,9 @@ When the command exits, subreap:
 3. with `--kill-orphans`, SIGTERMs the live ones, waits, SIGKILLs the stubborn
    ones, and collects them all, so a CI runner doesn't carry them to the next
    job;
-4. prints what it found, for each one: pid, parent pid, state, `comm` and
-   command line, and how it ended once collected.
+4. prints what it found, for each one: pid, parent pid, state, `comm` (the
+   kernel's short executable name) and how it ended once collected. The
+   argument vector stays out of the report unless you pass `--show-args`.
 
 ```sh
 subreap -- cargo test                          # fail the run if anything outlives it
@@ -98,6 +99,30 @@ subreap --timeout-ms 600000 -- make check      # a hard wall limit that kills th
 Wrapping a whole run (`subreap -- cargo nextest run`) finds what the run left
 behind; it can't say which test did it. To attribute a leak to a test, wrap
 the test's own command.
+
+### One test, via a cargo-nextest wrapper
+
+[Wrapper scripts](https://nexte.st/docs/configuration/wrapper-scripts/) are
+experimental (nextest's own docs: enable them, they are not stable). Nextest
+invokes the wrapper with the test binary first and the test's arguments
+after it, so the wrapper has to exec that command. A filterset keeps it to
+one test:
+
+```toml
+# .config/nextest.toml
+experimental = ["wrapper-scripts"]
+
+[scripts.wrapper.subreap]
+command = ["subreap", "--kill-orphans", "--quiet", "--"]
+
+[[profile.ci.scripts]]
+filter = 'binary_id(my_crate) and test(=leaks_a_helper)'
+run-wrapper = "subreap"
+```
+
+That runs `subreap --kill-orphans --quiet -- <test-binary> <args...>`. A
+leftover fails the test with exit 64 and is killed. The report names it by
+pid, state, parent and `comm`, not by the test's arguments.
 
 ### Options
 
@@ -111,6 +136,7 @@ the test's own command.
 | `--tiny-pipe` | Give the command pipes for stdout and stderr instead of your terminal, shrunk to the smallest size the kernel allows (`F_SETPIPE_SZ`: one page, 4096 bytes on most machines). subreap drains both concurrently and forwards the bytes. |
 | `--pipe-delay-ms <N>` | Implies `--tiny-pipe`. subreap reads nothing for the first N ms (or until the command exits), so a command that writes more than a page stalls for that long. |
 | `--json` | Also print the report as one JSON line, the last line of stderr. |
+| `--show-args` | Include each leftover's command-line arguments in the human report and in `--json`. Off by default, so a stored report does not copy arguments. |
 | `--quiet` | Print nothing of its own for a clean pass. |
 
 ### Pipe-stall mode
@@ -156,8 +182,11 @@ looks like subreap's. `--json` tells them apart (`command_exit`, `timed_out`).
  "leaked_live":1,"leaked_zombies":0,"ignored_zombies":0,"reaped":1,"killed":1,"survivors":0,
  "settled":0,"elapsed_ms":21,"pipe_capacity":null,"exit_code":64,
  "leaks":[{"pid":3799107,"ppid":3799091,"state":"live","comm":"sleep",
-           "cmdline":"sleep 30","terminated":true,"wait_status":"signaled 15"}]}
+           "terminated":true,"wait_status":"signaled 15"}]}
 ```
+
+`--show-args` adds `"cmdline"` to each leak (here it would be `"sleep 30"`).
+Without the flag that field is absent, in the human lines and in the JSON.
 
 - `leaked_live`, `leaked_zombies`: what was found when the command exited
   (after `--grace-ms`), counted even if `--kill-orphans` then removed it.

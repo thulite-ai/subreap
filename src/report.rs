@@ -93,7 +93,11 @@ impl Report {
     }
 
     /// The one-object JSON report, on a single line.
-    pub(crate) fn json(&self) -> String {
+    ///
+    /// `show_args` adds each leftover's command line. Without it the object
+    /// has pid, parent, state, `comm` and how the process ended, and nothing
+    /// from its argument vector.
+    pub(crate) fn json(&self, show_args: bool) -> String {
         let mut o = String::from("{");
         write!(o, "\"command_exit\":{},", opt(self.command_exit)).ok();
         write!(o, "\"command_signal\":{},", opt(self.command_signal)).ok();
@@ -122,8 +126,10 @@ impl Report {
             )
             .ok();
             json::push_string(&mut o, &l.comm);
-            o.push_str(",\"cmdline\":");
-            json::push_string(&mut o, &l.cmdline);
+            if show_args {
+                o.push_str(",\"cmdline\":");
+                json::push_string(&mut o, &l.cmdline);
+            }
             write!(o, ",\"terminated\":{},\"wait_status\":", l.terminated).ok();
             match &l.wait_status {
                 Some(s) => json::push_string(&mut o, s),
@@ -136,7 +142,10 @@ impl Report {
     }
 
     /// The summary for a person, one line per fact, each starting `subreap:`.
-    pub(crate) fn human(&self) -> String {
+    ///
+    /// `show_args` prints the command line after `comm`. The default line is
+    /// state, pid, parent, `comm` and outcome.
+    pub(crate) fn human(&self, show_args: bool) -> String {
         let mut o = String::new();
         if self.timed_out {
             let limit = self
@@ -192,14 +201,19 @@ impl Report {
             } else if l.terminated {
                 fate.push_str(" [signalled]");
             }
-            let words = if l.cmdline.is_empty() {
-                format!("[{}]", l.comm)
+            let args = if show_args {
+                let words = if l.cmdline.is_empty() {
+                    format!("[{}]", l.comm)
+                } else {
+                    l.cmdline.clone()
+                };
+                format!(" cmdline {words}")
             } else {
-                l.cmdline.clone()
+                String::new()
             };
             writeln!(
                 o,
-                "subreap:   {} pid {} ppid {} comm {} cmdline {words}{fate}",
+                "subreap:   {} pid {} ppid {} comm {}{args}{fate}",
                 l.state.word(),
                 l.pid,
                 l.ppid,
@@ -257,12 +271,17 @@ mod tests {
             leaks: vec![leak(State::Live), leak(State::Zombie)],
             ..Report::default()
         };
-        let j = r.json();
+        let j = r.json(true);
         assert!(!j.contains('\n'));
         assert!(j.contains("\"leaked_live\":1,\"leaked_zombies\":1"));
         assert!(j.contains("\"cmdline\":\"sleep \\\"30\\\"\""));
         assert!(j.contains("\"command_signal\":null"));
         assert!(j.starts_with('{') && j.ends_with("]}"));
+        let hidden = r.json(false);
+        assert!(!hidden.contains("cmdline"));
+        assert!(!hidden.contains("30"));
+        assert!(hidden.contains("\"comm\":\"sleep\""));
+        assert!(hidden.contains("\"pid\":7"));
     }
 
     #[test]
@@ -273,9 +292,9 @@ mod tests {
             ..Report::default()
         };
         assert_eq!(r.exit_code(), 0);
-        assert!(r.json().contains("\"ignored_zombies\":2,"));
+        assert!(r.json(false).contains("\"ignored_zombies\":2,"));
         assert!(
-            r.human()
+            r.human(false)
                 .contains("no leaked processes; ignored 2 zombie(s);")
         );
         let with_live = Report {
@@ -287,7 +306,7 @@ mod tests {
         assert_eq!(with_live.exit_code(), EXIT_LEAK);
         assert!(
             with_live
-                .human()
+                .human(false)
                 .contains("still running; ignored 1 zombie(s);")
         );
     }
@@ -299,8 +318,12 @@ mod tests {
             leaks: vec![leak(State::Live)],
             ..Report::default()
         };
-        let h = r.human();
+        let h = r.human(false);
         assert!(h.contains("LEAK: command exited 0 and left 1 live and 0 zombie"));
         assert!(h.contains("live pid 7 ppid 3 comm sleep"));
+        assert!(!h.contains("cmdline"));
+        assert!(!h.contains("30"));
+        let shown = r.human(true);
+        assert!(shown.contains("cmdline sleep \"30\""));
     }
 }

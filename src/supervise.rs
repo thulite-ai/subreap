@@ -78,6 +78,8 @@ struct Tracker {
     mid_run: Vec<Leak>,
     /// Set once the kernel answered `ENOSYS` to `pidfd_open` (before 5.3).
     pidfd_missing: bool,
+    /// Read `/proc/<pid>/cmdline` into the report. Off unless `--show-args`.
+    show_args: bool,
 }
 
 impl Tracker {
@@ -90,6 +92,7 @@ impl Tracker {
             statuses: BTreeMap::new(),
             mid_run: Vec::new(),
             pidfd_missing: false,
+            show_args: false,
         }
     }
 
@@ -118,7 +121,7 @@ impl Tracker {
             .iter()
             .filter(|p| p.ppid == self.me && p.pid != self.command && p.is_zombie())
         {
-            let mut leak = leak_of(p);
+            let mut leak = leak_of(p, self.show_args);
             match sys::reap_pid(p.pid).map_err(|e| format!("waitpid failed: {e}"))? {
                 Reaped::Child(pid, status) => {
                     let how = describe(status);
@@ -246,7 +249,7 @@ impl Tracker {
         let mut live_at_exit: BTreeSet<Ident> = BTreeSet::new();
         for p in &first {
             if p.is_zombie() {
-                leaks.insert(p.ident(), leak_of(p));
+                leaks.insert(p.ident(), leak_of(p, self.show_args));
             } else {
                 live_at_exit.insert(p.ident());
             }
@@ -268,7 +271,7 @@ impl Tracker {
             if p.is_zombie() && p.ppid == self.me && live_at_exit.contains(&p.ident()) {
                 continue;
             }
-            let fresh = leak_of(p);
+            let fresh = leak_of(p, self.show_args);
             let slot = leaks.entry(p.ident()).or_insert_with(|| fresh.clone());
             if !p.is_zombie() {
                 *slot = fresh;
@@ -283,7 +286,7 @@ impl Tracker {
     }
 }
 
-fn leak_of(p: &Proc) -> Leak {
+fn leak_of(p: &Proc, show_args: bool) -> Leak {
     Leak {
         pid: p.pid,
         starttime: p.starttime,
@@ -294,11 +297,12 @@ fn leak_of(p: &Proc) -> Leak {
             State::Live
         },
         comm: p.comm.clone(),
+        // Arguments stay out of the process unless the report will show them.
         // A zombie has no command line to read; its pid may be reused soon.
-        cmdline: if p.is_zombie() {
-            String::new()
-        } else {
+        cmdline: if show_args && !p.is_zombie() {
             procfs::cmdline(p.pid)
+        } else {
+            String::new()
         },
         terminated: false,
         wait_status: None,
@@ -479,6 +483,7 @@ pub(crate) fn run(opts: &Options) -> Result<Report, String> {
         .timeout_ms
         .and_then(|ms| started.checked_add(Duration::from_millis(ms)));
     let mut tracker = Tracker::new(me, child_pid);
+    tracker.show_args = opts.show_args;
     let outcome = wait_for_command(&mut child, deadline, &mut tracker)?;
     let mut report = Report {
         timeout_ms: opts.timeout_ms,

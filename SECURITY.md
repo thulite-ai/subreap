@@ -48,13 +48,15 @@ Only the latest release gets fixes.
   survivor in the report. The command's own pid is signalled by number: it is
   subreap's direct child and is not collected until subreap has stopped
   forwarding signals, so the kernel cannot recycle the number.
-- **`/proc` is trusted.** The report copies each leftover process's name and
-  command line out of `/proc`. Those strings come from whatever the command
-  ran, so treat them as untrusted text: the JSON report escapes them, and the
-  human summary prints them as they are (control characters included), so
-  don't pipe it into something that interprets escape sequences.
-- **The report shows command lines.** A leftover process's arguments can hold
-  secrets. Keep subreap's stderr where you would keep the command's own.
+- **`/proc` is trusted.** The report copies each leftover process's short
+  name (`comm`) out of `/proc`, and with `--show-args` its command line too.
+  Those strings come from whatever the command ran, so treat them as
+  untrusted text: the JSON report escapes them, and the human summary prints
+  them as they are (control characters included), so don't pipe it into
+  something that interprets escape sequences.
+- **Arguments are omitted unless you ask.** A leftover process's arguments
+  can hold secrets, so the default report does not read or print them. With
+  `--show-args`, keep subreap's stderr where you would keep the command's own.
 - **`--tiny-pipe` copies the command's output through subreap.** The output is
   forwarded as it is read, never interpreted. A command can still block on a
   full pipe by design: that is what the mode is for.
