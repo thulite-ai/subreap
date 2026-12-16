@@ -10,9 +10,11 @@
     reason = "raw prctl, waitpid, kill, fcntl, sigaction and pidfd calls; there is no safe std interface for them"
 )]
 
-use std::ffi::{c_int, c_long, c_ulong};
+use std::ffi::{c_int, c_long, c_ulong, c_void};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub(crate) const SIGINT: i32 = 2;
@@ -53,16 +55,17 @@ struct SigAction {
 }
 
 // SAFETY: these are the C library's own declarations (`prctl(2)`,
-// `waitpid(2)`, `kill(2)`, `fcntl(2)`, `sigaction(2)` and `syscall(2)`); every
-// call site below passes the argument types and counts those functions
-// document. `syscall` is variadic and reads each argument as a `long`, so its
-// call sites pass nothing else.
+// `waitpid(2)`, `kill(2)`, `fcntl(2)`, `sigaction(2)`, `write(2)` and
+// `syscall(2)`); every call site below passes the argument types and counts
+// those functions document. `syscall` is variadic and reads each argument as a
+// `long`, so its call sites pass nothing else.
 unsafe extern "C" {
     fn prctl(option: c_int, ...) -> c_int;
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
     fn kill(pid: c_int, sig: c_int) -> c_int;
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn sigaction(signum: c_int, act: *const SigAction, old: *mut SigAction) -> c_int;
+    fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
     fn syscall(number: c_long, ...) -> c_long;
 }
 
@@ -374,6 +377,41 @@ pub(crate) fn pending_signals_empty() -> bool {
     PENDING.load(Ordering::SeqCst) == 0
 }
 
+/// Writes `b"0"` to an open `cgroup.procs` descriptor using only the
+/// async-signal-safe `write(2)` syscall.
+fn write_cgroup_zero(fd: c_int) -> io::Result<()> {
+    static ZERO: [u8; 1] = *b"0";
+    loop {
+        // SAFETY: `fd` is an open writable `cgroup.procs` descriptor owned by
+        // the caller, `ZERO` is a valid 1-byte static buffer, and `write(2)`
+        // is async-signal-safe.
+        let rc = unsafe { write(fd, ZERO.as_ptr().cast(), ZERO.len()) };
+        if rc == 1 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(EINTR) {
+            return Err(err);
+        }
+    }
+}
+
+/// Moves the spawned child into the cgroup v2 backed by `procs_fd` (an open
+/// writable descriptor for `<cgroup>/cgroup.procs`) inside the fork child right
+/// before `exec`, so no descendant can spawn outside the cgroup.
+///
+/// `procs_fd` is owned by the command until the command is dropped after spawn
+/// and is close-on-exec, so it never leaks into the executed program.
+pub(crate) fn bind_child_to_cgroup(cmd: &mut Command, procs_fd: OwnedFd) {
+    // SAFETY: the `pre_exec` closure runs after `fork` and before `exec`. It
+    // performs only the async-signal-safe `write(2)` syscall (via
+    // `write_cgroup_zero`) on an already-open descriptor owned by the closure,
+    // allocating nothing and acquiring no locks.
+    unsafe {
+        cmd.pre_exec(move || write_cgroup_zero(procs_fd.as_raw_fd()));
+    }
+}
+
 /// The forwarded signals that arrived since the last call, lowest first.
 pub(crate) fn take_pending_signals() -> Vec<i32> {
     let bits = PENDING.swap(0, Ordering::SeqCst);
@@ -439,10 +477,7 @@ mod tests {
     const FD_CLOEXEC: c_int = 1;
 
     fn sleeper() -> std::process::Child {
-        std::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap()
+        Command::new("sleep").arg("30").spawn().unwrap()
     }
 
     fn opened(pid: u32) -> PidFd {

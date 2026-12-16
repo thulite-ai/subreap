@@ -14,6 +14,11 @@
     )
 )]
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod cgroup;
 mod cli;
 mod json;
 #[cfg(all(
@@ -63,11 +68,33 @@ fn run(opts: &Options) -> ExitCode {
         Ok(report) => {
             let code = report.exit_code();
             let clean = code == 0 && report.leaks.is_empty();
+            let render = report::RenderOptions {
+                show_args: opts.show_args,
+                resources: opts.resources,
+                show_resources: opts.show_resources,
+                timeline: opts.timeline,
+            };
             if !(opts.quiet && clean) {
-                eprint!("{}", report.human(opts.show_args));
+                eprint!("{}", report.human(render));
             }
             if opts.json {
-                eprintln!("{}", report.json(opts.show_args));
+                eprintln!("{}", report.json(opts.show_args, opts.show_resources));
+            }
+            if let Some(path) = &opts.report_path {
+                let mut body = report.report_v2_json(opts.show_args, opts.show_resources);
+                body.push('\n');
+                if let Err(e) = std::fs::write(path, body) {
+                    eprintln!("subreap: cannot write report `{}`: {e}", path.display());
+                    return ExitCode::from(report::EXIT_SETUP);
+                }
+            }
+            if let Some(path) = &opts.evidence_path {
+                let mut body = report.evidence_v1_json(opts.show_args, opts.show_resources);
+                body.push('\n');
+                if let Err(e) = std::fs::write(path, body) {
+                    eprintln!("subreap: cannot write evidence `{}`: {e}", path.display());
+                    return ExitCode::from(report::EXIT_SETUP);
+                }
             }
             ExitCode::from(code)
         }

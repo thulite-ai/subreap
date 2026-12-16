@@ -1,0 +1,161 @@
+name: subreap
+description: Run a Linux command as a subreaper to catch leaked descendants (including closed-stdio orphans), inspect held resources, and diagnose pipe/wait deadlocks on timeout.
+author: Thulite Technologies
+
+inputs:
+  command:
+    description: Shell command line to supervise under subreap (executed via `sh -c`).
+    required: true
+  grace-ms:
+    description: Milliseconds to wait after command exit before auditing leftovers.
+    required: false
+    default: '0'
+  kill-orphans:
+    description: Send SIGTERM then SIGKILL (or cgroup.kill) to leaked live descendants.
+    required: false
+    default: 'true'
+  kill-wait-ms:
+    description: Milliseconds between SIGTERM and SIGKILL during cleanup.
+    required: false
+    default: '1000'
+  ignore-zombies:
+    description: Do not fail on adopted zombies (still reaped and counted).
+    required: false
+    default: 'false'
+  timeout-ms:
+    description: Optional wall-clock limit in milliseconds; triggers deadlock autopsy and bounded cleanup on expiry.
+    required: false
+    default: ''
+  tiny-pipe:
+    description: Shrink stdout/stderr pipes to one page (4096 bytes) to surface pipe deadlocks.
+    required: false
+    default: 'false'
+  pipe-delay-ms:
+    description: Implies tiny-pipe; delay reading stdout/stderr for N milliseconds.
+    required: false
+    default: ''
+  timeline:
+    description: Print monotonic (+  14 ms) supervisor-observed lifecycle transitions.
+    required: false
+    default: 'false'
+  cgroup:
+    description: Delegated cgroup v2 containment mode (off, auto, or require).
+    required: false
+    default: 'off'
+  report-path:
+    description: Optional file path for clean versioned JSON report (schema_version 2).
+    required: false
+    default: ''
+  evidence-path:
+    description: Optional file path for a thulite-evidence-v1 JSON envelope.
+    required: false
+    default: ''
+  show-args:
+    description: Include leftover process command-line arguments in reports.
+    required: false
+    default: 'false'
+  show-resources:
+    description: Include raw open file, lock, and device paths in reports.
+    required: false
+    default: 'false'
+  quiet:
+    description: Suppress subreap output on a clean exit-0 run.
+    required: false
+    default: 'false'
+
+outputs:
+  exit-code:
+    description: Exit code returned by subreap (0 clean, 64 leak, 65 timeout, 2 setup failure, or wrapped command code).
+    value: ${{ steps.run.outputs.exit-code }}
+  report-path:
+    description: Path to the written schema_version 2 report file, if requested.
+    value: ${{ steps.run.outputs.report-path }}
+  evidence-path:
+    description: Path to the written thulite-evidence-v1 envelope, if requested.
+    value: ${{ steps.run.outputs.evidence-path }}
+
+runs:
+  using: composite
+  steps:
+    - name: Build subreap (zero external crates)
+      shell: bash
+      run: |
+        set -euo pipefail
+        cargo build --manifest-path "$GITHUB_ACTION_PATH/Cargo.toml" --release --locked --offline
+
+    - id: run
+      name: Run command under subreap
+      shell: bash
+      env:
+        SUBREAP_CMD: ${{ inputs.command }}
+        SUBREAP_GRACE_MS: ${{ inputs.grace-ms }}
+        SUBREAP_KILL_ORPHANS: ${{ inputs.kill-orphans }}
+        SUBREAP_KILL_WAIT_MS: ${{ inputs.kill-wait-ms }}
+        SUBREAP_IGNORE_ZOMBIES: ${{ inputs.ignore-zombies }}
+        SUBREAP_TIMEOUT_MS: ${{ inputs.timeout-ms }}
+        SUBREAP_TINY_PIPE: ${{ inputs.tiny-pipe }}
+        SUBREAP_PIPE_DELAY_MS: ${{ inputs.pipe-delay-ms }}
+        SUBREAP_TIMELINE: ${{ inputs.timeline }}
+        SUBREAP_CGROUP: ${{ inputs.cgroup }}
+        SUBREAP_REPORT_PATH: ${{ inputs.report-path }}
+        SUBREAP_EVIDENCE_PATH: ${{ inputs.evidence-path }}
+        SUBREAP_SHOW_ARGS: ${{ inputs.show-args }}
+        SUBREAP_SHOW_RESOURCES: ${{ inputs.show-resources }}
+        SUBREAP_QUIET: ${{ inputs.quiet }}
+      run: |
+        set -uo pipefail
+        args=()
+        if [ -n "$SUBREAP_GRACE_MS" ] && [ "$SUBREAP_GRACE_MS" != "0" ]; then
+          args+=(--grace-ms "$SUBREAP_GRACE_MS")
+        fi
+        if [ "$SUBREAP_KILL_ORPHANS" = "true" ]; then
+          args+=(--kill-orphans)
+        fi
+        if [ -n "$SUBREAP_KILL_WAIT_MS" ] && [ "$SUBREAP_KILL_WAIT_MS" != "1000" ]; then
+          args+=(--kill-wait-ms "$SUBREAP_KILL_WAIT_MS")
+        fi
+        if [ "$SUBREAP_IGNORE_ZOMBIES" = "true" ]; then
+          args+=(--ignore-zombies)
+        fi
+        if [ -n "$SUBREAP_TIMEOUT_MS" ]; then
+          args+=(--timeout-ms "$SUBREAP_TIMEOUT_MS")
+        fi
+        if [ "$SUBREAP_TINY_PIPE" = "true" ]; then
+          args+=(--tiny-pipe)
+        fi
+        if [ -n "$SUBREAP_PIPE_DELAY_MS" ]; then
+          args+=(--pipe-delay-ms "$SUBREAP_PIPE_DELAY_MS")
+        fi
+        if [ "$SUBREAP_TIMELINE" = "true" ]; then
+          args+=(--timeline)
+        fi
+        if [ -n "$SUBREAP_CGROUP" ] && [ "$SUBREAP_CGROUP" != "off" ]; then
+          args+=(--cgroup "$SUBREAP_CGROUP")
+        fi
+        if [ -n "$SUBREAP_REPORT_PATH" ]; then
+          args+=(--report "$SUBREAP_REPORT_PATH")
+        fi
+        if [ -n "$SUBREAP_EVIDENCE_PATH" ]; then
+          args+=(--evidence "$SUBREAP_EVIDENCE_PATH")
+        fi
+        if [ "$SUBREAP_SHOW_ARGS" = "true" ]; then
+          args+=(--show-args)
+        fi
+        if [ "$SUBREAP_SHOW_RESOURCES" = "true" ]; then
+          args+=(--show-resources)
+        fi
+        if [ "$SUBREAP_QUIET" = "true" ]; then
+          args+=(--quiet)
+        fi
+
+        set +e
+        "$GITHUB_ACTION_PATH/target/release/subreap" "${args[@]}" -- sh -c "$SUBREAP_CMD"
+        code=$?
+        set -e
+
+        {
+          echo "exit-code=$code"
+          echo "report-path=$SUBREAP_REPORT_PATH"
+          echo "evidence-path=$SUBREAP_EVIDENCE_PATH"
+        } >> "$GITHUB_OUTPUT"
+        exit "$code"

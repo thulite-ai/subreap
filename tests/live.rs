@@ -848,9 +848,623 @@ fn help_and_version_print_and_exit_0() {
     assert!(help.contains("EXIT CODES"));
     assert!(help.contains("--ignore-zombies"));
     assert!(help.contains("--show-args"));
+    assert!(help.contains("--resources"));
+    assert!(help.contains("--show-resources"));
+    assert!(help.contains("--deadlock-autopsy"));
+    assert!(help.contains("--timeline"));
+    assert!(help.contains("--cgroup"));
+    assert!(help.contains("--report"));
+    assert!(help.contains("--evidence"));
     let out = command(&["--version"]).output().expect("run");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
         format!("subreap {}", env!("CARGO_PKG_VERSION"))
+    );
+}
+
+// ---- escaping, test attribution, resource forensics, deadlock autopsy, timeline, cgroup ----
+
+/// Asserts `text` is syntactically valid JSON using `python3 -c 'import json, sys; json.loads(sys.stdin.read())'`.
+fn assert_valid_json(text: &str) {
+    let mut child = Command::new("python3")
+        .args(["-c", "import json, sys; json.loads(sys.stdin.read())"])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn python3 json validator");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(text.as_bytes())
+        .expect("write json");
+    let out = child.wait_with_output().expect("wait python3");
+    assert!(
+        out.status.success(),
+        "invalid JSON: {}\n--- payload ---\n{text}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn comm_and_cmdline_control_characters_are_escaped_in_human_output() {
+    let dir = scratch("escape-comm");
+    let pidfile = dir.join("pid");
+    let ready = dir.join("ready");
+    let report_file = dir.join("report.json");
+    let _guard = KillOnDrop(pidfile.clone());
+
+    let script_path = dir.join("evil.py");
+    fs::write(
+        &script_path,
+        r#"import ctypes, os, time
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    pid2 = os.fork()
+    if pid2 == 0:
+        libc = ctypes.CDLL(None)
+        libc.prctl.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+        libc.prctl(15, b"x\n::error::\x1b[31", 0, 0, 0)
+        os.closerange(0, 4096)
+        with open(os.environ["PIDFILE"], "w") as f:
+            f.write(str(os.getpid()))
+        with open(os.environ["READY"], "w") as f:
+            f.write("ok")
+        time.sleep(30)
+    os._exit(0)
+os.waitpid(pid, 0)
+end = time.monotonic() + 10
+while not os.path.exists(os.environ["READY"]) and time.monotonic() < end:
+    time.sleep(0.01)
+"#,
+    )
+    .expect("write evil.py");
+
+    let (out, _) = run(
+        &[
+            "--json",
+            "--show-args",
+            "--kill-orphans",
+            "--report",
+            report_file.to_str().expect("utf-8"),
+            "--",
+            "python3",
+            script_path.to_str().expect("utf-8"),
+            "arg\n::warning::injected\x1b[32m",
+        ],
+        &[("PIDFILE", &pidfile), ("READY", &ready)],
+    );
+    assert_eq!(out.status.code(), Some(64), "{}", stderr_text(&out));
+    let (human, json) = split_report(&out);
+    assert_valid_json(&json);
+    let file_json = fs::read_to_string(&report_file).expect("report file");
+    assert_valid_json(&file_json);
+
+    // Every single line of human output must be prefixed with `subreap: ` — no forged `::error::` line!
+    for line in human.lines() {
+        assert!(
+            line.starts_with("subreap: "),
+            "unprefixed or injected human line: {line:?}\nfull:\n{human}"
+        );
+        assert!(!line.contains('\x1b'), "raw ESC in human line: {line:?}");
+        assert!(!line.contains('\r'), "raw CR in human line: {line:?}");
+    }
+    assert!(
+        human.contains("x\\n::error::\\x1b[31"),
+        "expected escaped comm in human output:\n{human}"
+    );
+    assert!(
+        human.contains("arg\\n::warning::injected\\x1b[32m"),
+        "expected escaped cmdline in human output:\n{human}"
+    );
+    assert!(gone(pid_from(&pidfile)));
+}
+
+#[test]
+fn guilty_test_attribution_survives_setsid_double_fork_and_closed_stdio() {
+    let dir = scratch("test-attribution");
+    let pidfile = dir.join("pid");
+    let ready = dir.join("ready");
+    let report_file = dir.join("report.json");
+    let evidence_file = dir.join("evidence.json");
+    let _guard = KillOnDrop(pidfile.clone());
+
+    let py = r#"
+import os, time
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    pid2 = os.fork()
+    if pid2 == 0:
+        for fd in (0, 1, 2):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        with open(os.environ["PIDFILE"], "w") as f:
+            f.write(str(os.getpid()))
+        with open(os.environ["READY"], "w") as f:
+            f.write("ok")
+        time.sleep(30)
+    os._exit(0)
+os.waitpid(pid, 0)
+end = time.monotonic() + 10
+while not os.path.exists(os.environ["READY"]) and time.monotonic() < end:
+    time.sleep(0.01)
+"#;
+
+    let secret = "decoy-secret-token-must-never-leak-9911";
+    let mut cmd = command(&[
+        "--json",
+        "--kill-orphans",
+        "--report",
+        report_file.to_str().expect("utf-8"),
+        "--evidence",
+        evidence_file.to_str().expect("utf-8"),
+        "--",
+        "python3",
+        "-c",
+        py,
+    ]);
+    cmd.env("PIDFILE", &pidfile)
+        .env("READY", &ready)
+        .env("NEXTEST_TEST_NAME", "net::leaks_helper")
+        .env("SUPER_SECRET_TOKEN", secret)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = cmd.output().expect("run subreap");
+
+    assert_eq!(out.status.code(), Some(64), "{}", stderr_text(&out));
+    let (human, json) = split_report(&out);
+    assert_valid_json(&json);
+    let report_text = fs::read_to_string(&report_file).expect("report");
+    let evidence_text = fs::read_to_string(&evidence_file).expect("evidence");
+    assert_valid_json(&report_text);
+    assert_valid_json(&evidence_text);
+
+    assert!(
+        human.contains("[leaked by net::leaks_helper]"),
+        "missing attribution in human output:\n{human}"
+    );
+    assert!(
+        human.contains("closed stdio"),
+        "missing closed stdio in human output:\n{human}"
+    );
+    assert!(
+        json.contains("\"attributed_test\":\"net::leaks_helper\""),
+        "missing attributed_test in stderr json: {json}"
+    );
+    assert!(
+        report_text.contains("\"attributed_test\":\"net::leaks_helper\""),
+        "missing attributed_test in report file: {report_text}"
+    );
+    assert!(
+        evidence_text.contains("\"env_attribution_untrusted\""),
+        "missing explicit env non-claim in evidence: {evidence_text}"
+    );
+    // Secret env var must NEVER appear in any output!
+    for (label, text) in [
+        ("human", &human),
+        ("json", &json),
+        ("report", &report_text),
+        ("evidence", &evidence_text),
+    ] {
+        assert!(!text.contains(secret), "secret leaked into {label}: {text}");
+        assert!(
+            !text.contains("SUPER_SECRET_TOKEN"),
+            "secret key leaked into {label}: {text}"
+        );
+    }
+    assert!(gone(pid_from(&pidfile)));
+}
+
+const RESOURCE_ORPHAN_PY: &str = r#"
+import fcntl, os, socket, time
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    pid2 = os.fork()
+    if pid2 == 0:
+        os.closerange(3, 4096)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(1)
+        port = sock.getsockname()[1]
+        lf = open(os.environ["LOCKFILE"], "w")
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        df = open(os.environ["DELFILE"], "w")
+        os.unlink(os.environ["DELFILE"])
+        with open(os.environ["PORTFILE"], "w") as f:
+            f.write(str(port))
+        with open(os.environ["PIDFILE"], "w") as f:
+            f.write(str(os.getpid()))
+        for fd in (0, 1, 2):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        with open(os.environ["READY"], "w") as f:
+            f.write("ok")
+        time.sleep(30)
+    os._exit(0)
+os.waitpid(pid, 0)
+end = time.monotonic() + 10
+while not os.path.exists(os.environ["READY"]) and time.monotonic() < end:
+    time.sleep(0.01)
+"#;
+
+#[test]
+fn held_resource_forensics_reports_listening_port_flock_and_hides_paths_by_default() {
+    let dir = scratch("resources");
+    let pidfile = dir.join("pid");
+    let portfile = dir.join("port");
+    let ready = dir.join("ready");
+    let lockfile = dir.join("private-lock-sentinel-7731.lock");
+    let deletedfile = dir.join("deleted-sentinel-7731.tmp");
+    let report_default = dir.join("report-default.json");
+    let report_details = dir.join("report-details.json");
+    let _guard = KillOnDrop(pidfile.clone());
+    let envs = [
+        ("PIDFILE", pidfile.as_path()),
+        ("PORTFILE", portfile.as_path()),
+        ("READY", ready.as_path()),
+        ("LOCKFILE", lockfile.as_path()),
+        ("DELFILE", deletedfile.as_path()),
+    ];
+
+    // 1. Default run (without --show-resources): reports listening port & flock, hides raw file paths.
+    let (out, _) = run(
+        &[
+            "--json",
+            "--kill-orphans",
+            "--report",
+            report_default.to_str().expect("utf-8"),
+            "--",
+            "python3",
+            "-c",
+            RESOURCE_ORPHAN_PY,
+        ],
+        &envs,
+    );
+    assert_eq!(out.status.code(), Some(64), "{}", stderr_text(&out));
+    let port: u16 = fs::read_to_string(&portfile)
+        .expect("port file")
+        .trim()
+        .parse()
+        .expect("port number");
+    let expected_ep = format!("127.0.0.1:{port}");
+    let (human, json) = split_report(&out);
+    let rep = fs::read_to_string(&report_default).expect("report default");
+    assert_valid_json(&json);
+    assert_valid_json(&rep);
+
+    assert!(
+        human.contains(&format!("listening {expected_ep}")),
+        "expected {expected_ep} in human:\n{human}"
+    );
+    assert!(
+        human.contains("closed stdio"),
+        "missing closed stdio:\n{human}"
+    );
+    assert!(human.contains("1 flock"), "missing 1 flock:\n{human}");
+    assert!(
+        human.contains("1 deleted file"),
+        "missing deleted file count:\n{human}"
+    );
+    assert!(human.contains("RSS"), "missing RSS:\n{human}");
+    assert!(json.contains(&format!("\"{expected_ep}\"")), "{json}");
+    assert!(json.contains("\"stdio_closed\":true"), "{json}");
+    assert!(json.contains("\"open_locks\":1"), "{json}");
+    assert!(json.contains("\"flock_locks\":1"), "{json}");
+    assert!(json.contains("\"deleted_files\":1"), "{json}");
+    assert!(json.contains("\"inspection_complete\":true"), "{json}");
+    assert!(
+        !human.contains("private-lock-sentinel-7731")
+            && !json.contains("private-lock-sentinel-7731")
+            && !rep.contains("private-lock-sentinel-7731"),
+        "raw file path leaked without --show-resources:\nhuman={human}\njson={json}"
+    );
+    assert!(gone(pid_from(&pidfile)));
+
+    // 2. Opt-in --show-resources run: reveals raw paths safely.
+    fs::remove_file(&ready).ok();
+    let (out2, _) = run(
+        &[
+            "--json",
+            "--show-resources",
+            "--kill-orphans",
+            "--report",
+            report_details.to_str().expect("utf-8"),
+            "--",
+            "python3",
+            "-c",
+            RESOURCE_ORPHAN_PY,
+        ],
+        &envs,
+    );
+    assert_eq!(out2.status.code(), Some(64), "{}", stderr_text(&out2));
+    let (human2, json2) = split_report(&out2);
+    let rep2 = fs::read_to_string(&report_details).expect("report details");
+    assert_valid_json(&json2);
+    assert_valid_json(&rep2);
+    assert!(
+        human2.contains("private-lock-sentinel-7731.lock"),
+        "{human2}"
+    );
+    assert!(
+        json2.contains("private-lock-sentinel-7731.lock") && rep2.contains("\"details\":{"),
+        "{json2}"
+    );
+    assert!(gone(pid_from(&pidfile)));
+}
+
+const PIPE_DEADLOCK_PY: &str = r#"
+import os
+r_fd, w_fd = os.pipe()
+target = os.readlink(f"/proc/self/fd/{r_fd}")
+ino = target.split("[")[1].split("]")[0]
+with open(os.environ["PIPEINO"], "w") as f:
+    f.write(ino)
+with open(os.environ["PPIDFILE"], "w") as f:
+    f.write(str(os.getpid()))
+cpid = os.fork()
+if cpid == 0:
+    os.close(r_fd)
+    with open(os.environ["CPIDFILE"], "w") as f:
+        f.write(str(os.getpid()))
+    chunk = b"A" * 65536
+    while True:
+        os.write(w_fd, chunk)
+else:
+    os.close(w_fd)
+    # Classic bug: parent waits for child before draining pipe!
+    os.waitpid(cpid, 0)
+"#;
+
+#[test]
+fn deadlock_autopsy_diagnoses_pipe_wait_cycle() {
+    let dir = scratch("deadlock-cycle");
+    let child_pidfile = dir.join("child.pid");
+    let parent_pidfile = dir.join("parent.pid");
+    let pipe_inofile = dir.join("pipe.ino");
+    let report_file = dir.join("autopsy.json");
+    let _guard = KillOnDrop(child_pidfile.clone());
+
+    let (out, _) = run(
+        &[
+            "--json",
+            "--pipe-delay-ms",
+            "200",
+            "--timeout-ms",
+            "500",
+            "--kill-wait-ms",
+            "200",
+            "--report",
+            report_file.to_str().expect("utf-8"),
+            "--",
+            "python3",
+            "-c",
+            PIPE_DEADLOCK_PY,
+        ],
+        &[
+            ("CPIDFILE", &child_pidfile),
+            ("PPIDFILE", &parent_pidfile),
+            ("PIPEINO", &pipe_inofile),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(65), "{}", stderr_text(&out));
+    let (human, json) = split_report(&out);
+    let rep = fs::read_to_string(&report_file).expect("autopsy report");
+    assert_valid_json(&json);
+    assert_valid_json(&rep);
+
+    let cpid = pid_from(&child_pidfile);
+    let ppid = pid_from(&parent_pidfile);
+    let ino: u64 = fs::read_to_string(&pipe_inofile)
+        .expect("pipe ino")
+        .trim()
+        .parse()
+        .expect("u64 ino");
+
+    assert!(
+        human.contains("DEADLOCK AUTOPSY (pipe_wait_cycle)"),
+        "expected pipe_wait_cycle in human:\n{human}"
+    );
+    assert!(
+        human.contains(&format!("pipe:[{ino}]")),
+        "expected exact pipe inode {ino} in human:\n{human}"
+    );
+    assert!(
+        human.contains(&format!("pid {cpid}")) && human.contains(&format!("pid {ppid}")),
+        "expected both parent ({ppid}) and child ({cpid}) in human:\n{human}"
+    );
+    assert!(
+        human.contains("0 survivor(s) still running"),
+        "expected honest survivors count in timeout line:\n{human}"
+    );
+    assert!(json.contains("\"detected\":true"), "{json}");
+    assert!(json.contains("\"kind\":\"pipe_wait_cycle\""), "{json}");
+    assert!(json.contains(&ino.to_string()), "{json}");
+    assert!(gone(cpid) && gone(ppid));
+}
+
+#[test]
+fn deadlock_autopsy_diagnoses_pipe_delay_stall() {
+    let (out, _) = run(
+        &[
+            "--json",
+            "--pipe-delay-ms",
+            "60000",
+            "--timeout-ms",
+            "400",
+            "--kill-wait-ms",
+            "200",
+            "--",
+            "sh",
+            "-c",
+            "head -c 65536 /dev/zero >&2",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(65), "{}", stderr_text(&out));
+    let (human, json) = split_report(&out);
+    assert_valid_json(&json);
+    assert!(
+        human.contains("DEADLOCK AUTOPSY (pipe_delay_stall)"),
+        "expected pipe_delay_stall in human:\n{human}"
+    );
+    assert!(human.contains("--pipe-delay-ms"), "{human}");
+    assert!(json.contains("\"kind\":\"pipe_delay_stall\""), "{json}");
+}
+
+#[test]
+fn timeline_report_v2_and_evidence_v1_are_clean_and_fail_closed_on_bad_path() {
+    let dir = scratch("timeline-report-evidence");
+    let pidfile = dir.join("pid");
+    let report_file = dir.join("report.json");
+    let evidence_file = dir.join("evidence.json");
+    let _guard = KillOnDrop(pidfile.clone());
+
+    let script = closed_stdio_orphan("printf 'noisy-stderr-line\\n' >&2; exit 0");
+    let (out, _) = run(
+        &[
+            "--timeline",
+            "--kill-orphans",
+            "--report",
+            report_file.to_str().expect("utf-8"),
+            "--evidence",
+            evidence_file.to_str().expect("utf-8"),
+            "--",
+            "sh",
+            "-c",
+            &script,
+        ],
+        &[("PIDFILE", &pidfile)],
+    );
+    assert_eq!(out.status.code(), Some(64), "{}", stderr_text(&out));
+    let human = stderr_text(&out);
+    assert!(
+        human.contains("observed supervisor transitions, not exhaustive fork tracing"),
+        "missing timeline disclaimer:\n{human}"
+    );
+    assert!(human.contains(" ms  command started"), "{human}");
+    assert!(human.contains(" ms  command exited 0"), "{human}");
+    assert!(
+        human.contains(" ms  finished (exit 64, 0 survivor(s))"),
+        "{human}"
+    );
+
+    let report_text = fs::read_to_string(&report_file).expect("report file");
+    assert_valid_json(&report_text);
+    assert!(report_text.starts_with("{\"schema_version\":2,"));
+    assert!(
+        !report_text.contains("noisy-stderr-line"),
+        "report must be independent of wrapped command stderr"
+    );
+    assert!(report_text.contains("\"timeline\":["));
+
+    let evidence_text = fs::read_to_string(&evidence_file).expect("evidence file");
+    assert_valid_json(&evidence_text);
+    assert!(evidence_text.contains("\"schema\":\"thulite-evidence-v1\""));
+    assert!(evidence_text.contains("\"outcome\":\"leak\""));
+    assert!(evidence_text.contains("\"complete\":true"));
+    assert!(evidence_text.contains("\"claims\":["));
+    assert!(evidence_text.contains("\"non_claims\":["));
+    assert!(evidence_text.contains("\"timeline_observed_only\""));
+    assert!(gone(pid_from(&pidfile)));
+
+    // Unwritable report path fails closed with exit 2.
+    let bad = dir.join("missing-dir").join("report.json");
+    let (bad_out, _) = run(
+        &["--report", bad.to_str().expect("utf-8"), "--", "true"],
+        &[],
+    );
+    assert_eq!(bad_out.status.code(), Some(2));
+    assert!(stderr_text(&bad_out).contains("cannot write report"));
+}
+
+#[test]
+fn cgroup_v2_mode_enforces_require_and_collects_peaks_when_delegated() {
+    let dir = scratch("cgroup");
+    let pidfile = dir.join("pid");
+    let ready = dir.join("ready");
+    let report_file = dir.join("cg-report.json");
+    let evidence_file = dir.join("cg-evidence.json");
+    let _guard = KillOnDrop(pidfile.clone());
+
+    // Probe whether this environment has a delegated cgroup v2 subtree.
+    let (probe, _) = run(&["--cgroup", "require", "--quiet", "--", "true"], &[]);
+    if probe.status.code() == Some(2) {
+        // Non-delegated host (for example some container/CI runners):
+        // `--cgroup require` MUST exit 2 and never silently degrade, while
+        // `--cgroup auto` cleanly continues without cgroup containment.
+        assert!(
+            stderr_text(&probe).contains("--cgroup require:"),
+            "{}",
+            stderr_text(&probe)
+        );
+        let (auto_out, _) = run(&["--cgroup", "auto", "--json", "--", "true"], &[]);
+        assert_eq!(
+            auto_out.status.code(),
+            Some(0),
+            "{}",
+            stderr_text(&auto_out)
+        );
+        let json = report(&auto_out);
+        assert!(json.contains("\"active\":false"), "{json}");
+        return;
+    }
+
+    assert_eq!(probe.status.code(), Some(0), "{}", stderr_text(&probe));
+    // Delegated host: spawn a stubborn SIGTERM-ignoring closed-stdio orphan so
+    // `subreap --cgroup require` exercises memory.peak, pids.peak, populated,
+    // and cgroup.kill cleanup!
+    let script = "(trap '' TERM; : > \"$READY\"; exec sleep 30 <&- >&- 2>&-) & echo $! > \"$PIDFILE\"; \
+                  until [ -e \"$READY\" ]; do sleep 0.01; done; exit 0";
+    let (out, _) = run(
+        &[
+            "--cgroup",
+            "require",
+            "--kill-orphans",
+            "--kill-wait-ms",
+            "200",
+            "--timeline",
+            "--json",
+            "--report",
+            report_file.to_str().expect("utf-8"),
+            "--evidence",
+            evidence_file.to_str().expect("utf-8"),
+            "--",
+            "sh",
+            "-c",
+            script,
+        ],
+        &[("PIDFILE", &pidfile), ("READY", &ready)],
+    );
+    assert_eq!(out.status.code(), Some(64), "{}", stderr_text(&out));
+    let (human, json) = split_report(&out);
+    let rep = fs::read_to_string(&report_file).expect("cg report");
+    let ev = fs::read_to_string(&evidence_file).expect("cg evidence");
+    assert_valid_json(&json);
+    assert_valid_json(&rep);
+    assert_valid_json(&ev);
+
+    assert!(human.contains("subreap: cgroup (require):"), "{human}");
+    assert!(json.contains("\"mode\":\"require\""), "{json}");
+    assert!(json.contains("\"active\":true"), "{json}");
+    assert!(json.contains("\"populated\":false"), "{json}");
+    assert!(json.contains("\"killed_via_cgroup\":true"), "{json}");
+    assert!(ev.contains("\"cgroup_v2_containment\""), "{ev}");
+    assert!(ev.contains("\"complete\":true"), "{ev}");
+    assert!(gone(pid_from(&pidfile)));
+
+    // Verify ephemeral cgroup directory was removed on cleanup.
+    let cg_path_raw = field(&json, "path");
+    let cg_path = cg_path_raw.trim_matches('"');
+    assert!(
+        !Path::new(cg_path).exists(),
+        "ephemeral cgroup directory was not cleaned up: {cg_path}"
     );
 }

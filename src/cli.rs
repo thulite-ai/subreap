@@ -1,6 +1,7 @@
 //! The command line: `subreap [options] -- <cmd> [args...]`.
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 
 pub(crate) const HELP: &str = "\
 subreap: run a command as a Linux subreaper and fail it when it leaves a process behind
@@ -18,15 +19,31 @@ OPTIONS
                          (zombies) as leaks; they are still reaped, and the
                          report says how many were ignored. Live leftovers
                          still fail the run
-    --timeout-ms <N>     wall-clock limit for the command; on expiry the whole
-                         process tree is killed and the exit code is 65
+    --timeout-ms <N>     wall-clock limit for the command; on expiry a deadlock
+                         autopsy runs, bounded tree cleanup is attempted, and
+                         the exit code is 65
     --tiny-pipe          give the command pipes (not your terminal) for stdout
                          and stderr, shrunk to the smallest size the kernel
                          allows (one page, 4096 bytes), drained concurrently
     --pipe-delay-ms <N>  as --tiny-pipe, but read nothing for the first N ms
                          (or until the command exits), so a command that
                          writes more than a page stalls and a deadlock shows
+    --resources          inspect held resource summaries on live survivors
+                         (closed stdio, RSS, listening ports, locks, GPU,
+                         deleted files; on by default)
+    --show-resources     also include raw open file, lock and device paths in
+                         reports. Off by default to avoid copying host paths
+    --deadlock-autopsy   inspect blocked syscalls, wchan and pipe inodes right
+                         before cleanup on --timeout-ms (automatic on timeout)
+    --timeline           print monotonic (+  14 ms) supervisor-observed
+                         lifecycle transitions (not exhaustive fork tracing)
+    --cgroup <MODE>      delegated cgroup v2 containment: off (default), auto,
+                         or require (exits 2 if delegation is unavailable)
     --json               print the report as one JSON line, last on stderr
+    --report <FILE>      write clean versioned JSON (schema_version: 2) to
+                         FILE, independent of the wrapped command's stderr
+    --evidence <FILE>    write a thulite-evidence-v1 JSON envelope (outcome,
+                         complete, claims, non_claims) to FILE
     --show-args          include each leftover process's command-line
                          arguments in the report. Off by default: the report
                          names pid, state, parent and the short executable
@@ -43,10 +60,31 @@ EXIT CODES
          the command's own exit code (128 + N if signal N ended it)
     64   the command exited 0 but left a live or zombie descendant
          (a live one, with --ignore-zombies)
-    65   --timeout-ms expired (everything was killed)
-    2    bad command line, or subreap could not set itself up
+    65   --timeout-ms expired (bounded tree cleanup attempted; report states
+         observed survivors)
+    2    bad command line, or subreap could not set itself up (including
+         --cgroup require without delegation, or unwritable --report/--evidence)
 
 Linux only (x86-64 and 64-bit Arm).";
+
+/// Whether to place the command in an ephemeral delegated cgroup v2 subtree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CgroupMode {
+    #[default]
+    Off,
+    Auto,
+    Require,
+}
+
+impl CgroupMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            CgroupMode::Off => "off",
+            CgroupMode::Auto => "auto",
+            CgroupMode::Require => "require",
+        }
+    }
+}
 
 /// Everything a run needs to know.
 #[allow(
@@ -62,7 +100,14 @@ pub(crate) struct Options {
     pub(crate) timeout_ms: Option<u64>,
     pub(crate) tiny_pipe: bool,
     pub(crate) pipe_delay_ms: u64,
+    pub(crate) resources: bool,
+    pub(crate) show_resources: bool,
+    pub(crate) deadlock_autopsy: bool,
+    pub(crate) timeline: bool,
+    pub(crate) cgroup: CgroupMode,
     pub(crate) json: bool,
+    pub(crate) report_path: Option<PathBuf>,
+    pub(crate) evidence_path: Option<PathBuf>,
     pub(crate) show_args: bool,
     pub(crate) quiet: bool,
     pub(crate) command: Vec<OsString>,
@@ -78,7 +123,14 @@ impl Options {
             timeout_ms: None,
             tiny_pipe: false,
             pipe_delay_ms: 0,
+            resources: true,
+            show_resources: false,
+            deadlock_autopsy: true,
+            timeline: false,
+            cgroup: CgroupMode::Off,
             json: false,
+            report_path: None,
+            evidence_path: None,
             show_args: false,
             quiet: false,
             command: Vec::new(),
@@ -123,6 +175,13 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, 
             "--kill-orphans" => flag(name, inline.as_deref(), &mut opts.kill_orphans)?,
             "--ignore-zombies" => flag(name, inline.as_deref(), &mut opts.ignore_zombies)?,
             "--tiny-pipe" => flag(name, inline.as_deref(), &mut opts.tiny_pipe)?,
+            "--resources" => flag(name, inline.as_deref(), &mut opts.resources)?,
+            "--show-resources" => {
+                flag(name, inline.as_deref(), &mut opts.show_resources)?;
+                opts.resources = true;
+            }
+            "--deadlock-autopsy" => flag(name, inline.as_deref(), &mut opts.deadlock_autopsy)?,
+            "--timeline" => flag(name, inline.as_deref(), &mut opts.timeline)?,
             "--json" => flag(name, inline.as_deref(), &mut opts.json)?,
             "--show-args" => flag(name, inline.as_deref(), &mut opts.show_args)?,
             "--quiet" => flag(name, inline.as_deref(), &mut opts.quiet)?,
@@ -139,6 +198,21 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, 
                 }
                 opts.timeout_ms = Some(ms);
             }
+            "--cgroup" => {
+                let mode = string_value(name, inline, &mut args)?;
+                opts.cgroup = match mode.as_str() {
+                    "off" => CgroupMode::Off,
+                    "auto" => CgroupMode::Auto,
+                    "require" => CgroupMode::Require,
+                    _ => {
+                        return Err(format!(
+                            "--cgroup must be one of `off`, `auto`, or `require`, got `{mode}`"
+                        ));
+                    }
+                };
+            }
+            "--report" => opts.report_path = Some(path_value(name, inline, &mut args)?),
+            "--evidence" => opts.evidence_path = Some(path_value(name, inline, &mut args)?),
             other if other.starts_with('-') => return Err(format!("unknown option `{other}`")),
             _ => {
                 return Err(format!(
@@ -182,6 +256,39 @@ fn value(
             .map_err(|_| format!("{name} needs a number")),
         None => Err(format!("{name} needs a value")),
     }
+}
+
+fn string_value(
+    name: &str,
+    inline: Option<String>,
+    rest: &mut impl Iterator<Item = OsString>,
+) -> Result<String, String> {
+    if let Some(v) = inline {
+        return Ok(v);
+    }
+    match rest.next() {
+        Some(v) => v
+            .into_string()
+            .map_err(|_| format!("{name} needs a UTF-8 value")),
+        None => Err(format!("{name} needs a value")),
+    }
+}
+
+fn path_value(
+    name: &str,
+    inline: Option<String>,
+    rest: &mut impl Iterator<Item = OsString>,
+) -> Result<PathBuf, String> {
+    let raw = if let Some(v) = inline {
+        OsString::from(v)
+    } else {
+        rest.next()
+            .ok_or_else(|| format!("{name} needs a file path"))?
+    };
+    if raw.is_empty() {
+        return Err(format!("{name} needs a non-empty file path"));
+    }
+    Ok(PathBuf::from(raw))
 }
 
 fn number(name: &str, text: &str) -> Result<u64, String> {
@@ -257,6 +364,12 @@ mod tests {
         assert!(parse_strs(&["--grace-ms", "soon", "--", "x"]).is_err());
         assert!(parse_strs(&["--grace-ms"]).is_err());
         assert!(parse_strs(&["--json=yes", "--", "x"]).is_err());
+        assert!(parse_strs(&["--cgroup", "bogus", "--", "x"]).is_err());
+        assert!(parse_strs(&["--cgroup"]).is_err());
+        assert!(parse_strs(&["--report"]).is_err());
+        assert!(parse_strs(&["--report=", "--", "x"]).is_err());
+        assert!(parse_strs(&["--evidence"]).is_err());
+        assert!(parse_strs(&["--evidence=", "--", "x"]).is_err());
     }
 
     #[test]
@@ -267,6 +380,10 @@ mod tests {
             "--version=",
             "--version=1",
             "--ignore-zombies=no",
+            "--timeline=1",
+            "--resources=1",
+            "--show-resources=1",
+            "--deadlock-autopsy=1",
         ] {
             let err = parse_strs(&[arg, "--", "x"]).unwrap_err();
             assert!(err.ends_with("takes no value"), "{arg}: {err}");
@@ -298,6 +415,34 @@ mod tests {
                 .unwrap_err()
                 .ends_with("takes no value")
         );
+    }
+
+    #[test]
+    fn new_forensics_and_containment_flags_parse() {
+        let o = run(&[
+            "--resources",
+            "--show-resources",
+            "--deadlock-autopsy",
+            "--timeline",
+            "--cgroup=require",
+            "--report",
+            "/tmp/r.json",
+            "--evidence=/tmp/e.json",
+            "--",
+            "true",
+        ]);
+        assert!(o.resources);
+        assert!(o.show_resources);
+        assert!(o.deadlock_autopsy);
+        assert!(o.timeline);
+        assert_eq!(o.cgroup, CgroupMode::Require);
+        assert_eq!(o.report_path, Some(PathBuf::from("/tmp/r.json")));
+        assert_eq!(o.evidence_path, Some(PathBuf::from("/tmp/e.json")));
+        assert_eq!(
+            run(&["--cgroup", "auto", "--", "x"]).cgroup,
+            CgroupMode::Auto
+        );
+        assert_eq!(run(&["--cgroup", "off", "--", "x"]).cgroup, CgroupMode::Off);
     }
 
     #[test]

@@ -1,18 +1,47 @@
-//! Reads the process table from `/proc`: who is alive, who is a zombie, whose
-//! descendant each process is, and when each one started.
+//! Reads the process table and forensic metadata from `/proc`: who is alive,
+//! who is a zombie, whose descendant each process is, allowlisted test-runner
+//! attribution, held resources, and timeout deadlock state.
 
+use crate::report::{BlockedProc, DeadlockAutopsy, ResourceDetails, ResourceForensics, WaitEdge};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read};
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 
 /// How much of `/proc/<pid>/cmdline` is read and kept.
 const CMDLINE_MAX: usize = 512;
+/// Maximum bytes read from `/proc/<pid>/environ` when scanning for allowlisted
+/// test-runner keys. Non-allowlisted keys are discarded immediately.
+const ENVIRON_MAX: u64 = 256 * 1024;
+/// Maximum length kept for a single attributed test name.
+const ATTRIBUTION_VALUE_MAX: usize = 256;
+/// Maximum bytes read from `/proc/<pid>/status`, `/proc/<pid>/syscall`, or
+/// `/proc/<pid>/wchan`.
+const SMALL_PROC_MAX: u64 = 64 * 1024;
+/// Maximum bytes read from `/proc/locks` or `/proc/<pid>/net/*`.
+const TABLE_PROC_MAX: u64 = 2 * 1024 * 1024;
+/// Maximum open file descriptors inspected per process before marking
+/// `inspection_complete = false`.
+const MAX_FDS_PER_PROC: usize = 4096;
 /// How many parents `is_below` follows before it gives up (a real chain is
 /// far shorter; the bound only stops a pathological table from looping).
 const ANCESTRY_MAX: usize = 4096;
 /// Whitespace-separated fields of `/proc/<pid>/stat` between `ppid` (field 4)
 /// and `starttime` (field 22), exclusive.
 const FIELDS_BETWEEN_PPID_AND_START: usize = 17;
+
+/// Explicit allowlist of environment keys consulted for guilty-test
+/// attribution, in priority order. No other environment variable is ever
+/// extracted or stored.
+pub(crate) const ATTRIBUTION_ENV_KEYS: [&str; 5] = [
+    "NEXTEST_TEST_NAME",
+    "PYTEST_CURRENT_TEST",
+    "GO_TEST_NAME",
+    "CARGO_TEST_NAME",
+    "JEST_CURRENT_TEST",
+];
 
 /// One line of the process table.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -132,18 +161,983 @@ pub(crate) fn descendants(all: &[Proc], root: u32) -> Vec<Proc> {
     out
 }
 
+/// Bounded read of a `/proc` file into bytes.
+fn read_bounded(path: impl AsRef<Path>, limit: u64) -> Option<Vec<u8>> {
+    let file = fs::File::open(path).ok()?;
+    let mut raw = Vec::new();
+    file.take(limit).read_to_end(&mut raw).ok()?;
+    Some(raw)
+}
+
 /// The command line of `pid`, words joined by spaces; empty for a zombie or a
 /// process that is already gone.
 pub(crate) fn cmdline(pid: u32) -> String {
-    let Ok(file) = fs::File::open(format!("/proc/{pid}/cmdline")) else {
+    let Some(raw) = read_bounded(format!("/proc/{pid}/cmdline"), CMDLINE_MAX as u64) else {
         return String::new();
     };
-    let mut raw = Vec::new();
-    if file.take(CMDLINE_MAX as u64).read_to_end(&mut raw).is_err() {
-        return String::new();
-    }
     let text = String::from_utf8_lossy(&raw).replace('\0', " ");
     text.trim_end().to_owned()
+}
+
+/// Reads ONLY allowlisted test-runner environment keys from
+/// `/proc/<pid>/environ` (bounded read, safe `None` on `EACCES`/`ENOENT`).
+///
+/// Never extracts or stores arbitrary environment variables.
+pub(crate) fn read_attributed_test(pid: u32) -> Option<String> {
+    let raw = read_bounded(format!("/proc/{pid}/environ"), ENVIRON_MAX)?;
+    parse_attributed_test(&raw)
+}
+
+/// Extracts the highest-priority allowlisted test name from raw NUL-separated
+/// `/proc/<pid>/environ` bytes, ignoring every other variable.
+pub(crate) fn parse_attributed_test(raw: &[u8]) -> Option<String> {
+    let mut best: Option<(usize, String)> = None;
+    for entry in raw.split(|&b| b == 0) {
+        let Some(eq) = entry.iter().position(|&b| b == b'=') else {
+            continue;
+        };
+        let key_bytes = entry.get(..eq)?;
+        let Ok(key) = std::str::from_utf8(key_bytes) else {
+            continue;
+        };
+        let Some(priority) = ATTRIBUTION_ENV_KEYS.iter().position(|&k| k == key) else {
+            continue;
+        };
+        if best.as_ref().is_some_and(|(p, _)| *p <= priority) {
+            continue;
+        }
+        let val_bytes = entry.get(eq.saturating_add(1)..)?;
+        let trimmed = String::from_utf8_lossy(val_bytes);
+        let trimmed = trimmed.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        best = Some((priority, truncate_utf8(trimmed, ATTRIBUTION_VALUE_MAX)));
+        if priority == 0 {
+            break;
+        }
+    }
+    best.map(|(_, v)| v)
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end = end.saturating_sub(1);
+    }
+    s.get(..end).unwrap_or("").to_owned()
+}
+
+// ---- held resource forensics ----
+
+/// Parses `VmRSS:` (in KiB) from `/proc/<pid>/status`.
+pub(crate) fn parse_vm_rss_kib(status: &str) -> Option<u64> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            return rest.split_whitespace().next()?.parse().ok();
+        }
+    }
+    None
+}
+
+/// Parses `socket:[12345]` -> `Some(12345)`.
+pub(crate) fn parse_socket_inode(target: &str) -> Option<u64> {
+    target
+        .strip_prefix("socket:[")?
+        .strip_suffix(']')?
+        .parse()
+        .ok()
+}
+
+/// Parses `pipe:[12345]` -> `Some(12345)`.
+pub(crate) fn parse_pipe_inode(target: &str) -> Option<u64> {
+    target
+        .strip_prefix("pipe:[")?
+        .strip_suffix(']')?
+        .parse()
+        .ok()
+}
+
+/// Returns the pipe inode for an open file descriptor in this process.
+pub(crate) fn pipe_inode_of_fd(raw_fd: i32) -> Option<u64> {
+    let target = fs::read_link(format!("/proc/self/fd/{raw_fd}")).ok()?;
+    parse_pipe_inode(&target.to_string_lossy())
+}
+
+fn is_gpu_device(target: &str) -> bool {
+    target.starts_with("/dev/nvidia") || target.starts_with("/dev/dri/render")
+}
+
+fn is_stdio_stream(target: &str) -> bool {
+    target != "/dev/null" && !target.starts_with("socket:[")
+}
+
+/// Splits a Linux `dev_t` into `(major, minor)` matching `/proc/locks`.
+fn split_dev(dev: u64) -> (u64, u64) {
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    (major, minor)
+}
+
+/// Inspects held resources for a live survivor before signalling/killing.
+///
+/// Re-checks `(pid, starttime)` at the end so stale data from a reused pid is
+/// never reported. Raw filesystem paths are only collected when
+/// `include_details` is true (`--show-resources`).
+pub(crate) fn inspect_resources(
+    pid: u32,
+    starttime: u64,
+    include_details: bool,
+) -> ResourceForensics {
+    let mut out = ResourceForensics {
+        inspection_complete: true,
+        ..ResourceForensics::default()
+    };
+    let mut details = include_details.then(ResourceDetails::default);
+
+    if let Some(raw_status) = read_bounded(format!("/proc/{pid}/status"), SMALL_PROC_MAX) {
+        out.rss_kib = parse_vm_rss_kib(&String::from_utf8_lossy(&raw_status));
+    } else {
+        out.inspection_complete = false;
+    }
+
+    let mut socket_inodes = BTreeSet::new();
+    let mut file_dev_inos: BTreeMap<(u64, u64, u64), String> = BTreeMap::new();
+    let mut has_open_stdio = false;
+    let mut fd_dir_ok = false;
+
+    if let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) {
+        fd_dir_ok = true;
+        let mut scanned = 0usize;
+        for entry in entries {
+            if scanned >= MAX_FDS_PER_PROC {
+                out.inspection_complete = false;
+                break;
+            }
+            let Ok(entry) = entry else {
+                out.inspection_complete = false;
+                continue;
+            };
+            scanned = scanned.saturating_add(1);
+            let fd_name = entry.file_name();
+            let fd_num = fd_name.to_str().and_then(|s| s.parse::<u32>().ok());
+            let Ok(link) = fs::read_link(entry.path()) else {
+                out.inspection_complete = false;
+                continue;
+            };
+            let target = link.to_string_lossy().into_owned();
+            if matches!(fd_num, Some(0..=2)) && is_stdio_stream(&target) {
+                has_open_stdio = true;
+            }
+            classify_fd(
+                &entry.path(),
+                &target,
+                &mut out,
+                details.as_mut(),
+                &mut socket_inodes,
+                &mut file_dev_inos,
+            );
+        }
+    } else {
+        out.inspection_complete = false;
+    }
+    out.stdio_closed = fd_dir_ok && !has_open_stdio;
+
+    if !socket_inodes.is_empty() {
+        let mut ports = BTreeSet::new();
+        scan_net_table(pid, "tcp", false, true, &socket_inodes, &mut ports);
+        scan_net_table(pid, "tcp6", true, true, &socket_inodes, &mut ports);
+        scan_net_table(pid, "udp", false, false, &socket_inodes, &mut ports);
+        scan_net_table(pid, "udp6", true, false, &socket_inodes, &mut ports);
+        out.listening_ports = ports.into_iter().collect();
+    }
+
+    if let Some(raw_locks) = read_bounded("/proc/locks", TABLE_PROC_MAX) {
+        let locks_text = String::from_utf8_lossy(&raw_locks);
+        let (total, flocks, lock_details) =
+            parse_proc_locks(&locks_text, pid, &file_dev_inos, include_details);
+        out.open_locks = total;
+        out.flock_locks = flocks;
+        if let Some(d) = details.as_mut() {
+            d.locks = lock_details;
+        }
+    } else {
+        out.inspection_complete = false;
+    }
+
+    if let Some(d) = details.as_mut() {
+        d.regular_files.sort();
+        d.regular_files.dedup();
+        d.deleted_files.sort();
+        d.deleted_files.dedup();
+        d.gpu_devices.sort();
+        d.gpu_devices.dedup();
+        d.locks.sort();
+        d.locks.dedup();
+    }
+    out.details = details;
+
+    // Verify the pid still belongs to the exact same process.
+    if read_proc(pid).is_none_or(|now| now.starttime != starttime) {
+        return ResourceForensics {
+            inspection_complete: false,
+            ..ResourceForensics::default()
+        };
+    }
+    out
+}
+
+fn classify_fd(
+    fd_path: &Path,
+    target: &str,
+    out: &mut ResourceForensics,
+    details: Option<&mut ResourceDetails>,
+    socket_inodes: &mut BTreeSet<u64>,
+    file_dev_inos: &mut BTreeMap<(u64, u64, u64), String>,
+) {
+    if let Some(ino) = parse_socket_inode(target) {
+        out.open_sockets = out.open_sockets.saturating_add(1);
+        socket_inodes.insert(ino);
+        return;
+    }
+    if target.starts_with("pipe:[") || target.starts_with("anon_inode:[") {
+        return;
+    }
+    if is_gpu_device(target) {
+        out.gpu_devices = out.gpu_devices.saturating_add(1);
+        if let Some(d) = details {
+            d.gpu_devices.push(target.to_owned());
+        }
+        return;
+    }
+    if target.ends_with(" (deleted)") && target.starts_with('/') {
+        out.deleted_files = out.deleted_files.saturating_add(1);
+        record_dev_ino(fd_path, target, file_dev_inos);
+        if let Some(d) = details {
+            d.deleted_files.push(target.to_owned());
+        }
+        return;
+    }
+    if target.starts_with('/')
+        && let Ok(meta) = fs::metadata(fd_path)
+        && meta.is_file()
+    {
+        out.regular_files = out.regular_files.saturating_add(1);
+        let (maj, min) = split_dev(meta.dev());
+        file_dev_inos.insert((maj, min, meta.ino()), target.to_owned());
+        if let Some(d) = details {
+            d.regular_files.push(target.to_owned());
+        }
+    }
+}
+
+fn record_dev_ino(fd_path: &Path, target: &str, map: &mut BTreeMap<(u64, u64, u64), String>) {
+    if let Ok(meta) = fs::metadata(fd_path) {
+        let (maj, min) = split_dev(meta.dev());
+        map.insert((maj, min, meta.ino()), target.to_owned());
+    }
+}
+
+fn scan_net_table(
+    pid: u32,
+    table: &str,
+    ipv6: bool,
+    tcp: bool,
+    socket_inodes: &BTreeSet<u64>,
+    out: &mut BTreeSet<String>,
+) {
+    let Some(raw) = read_bounded(format!("/proc/{pid}/net/{table}"), TABLE_PROC_MAX) else {
+        return;
+    };
+    let text = String::from_utf8_lossy(&raw);
+    for endpoint in parse_proc_net_listening(&text, ipv6, tcp, socket_inodes) {
+        out.insert(endpoint);
+    }
+}
+
+/// Parses listening TCP (`st == 0A`) or bound unconnected UDP (`st == 07`,
+/// local port != 0, remote port == 0) sockets whose inodes are in `inodes`.
+pub(crate) fn parse_proc_net_listening(
+    text: &str,
+    ipv6: bool,
+    tcp: bool,
+    inodes: &BTreeSet<u64>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        let (Some(&local), Some(&rem), Some(&state), Some(&ino_str)) =
+            (cols.get(1), cols.get(2), cols.get(3), cols.get(9))
+        else {
+            continue;
+        };
+        let Ok(inode) = ino_str.parse::<u64>() else {
+            continue;
+        };
+        if !inodes.contains(&inode) {
+            continue;
+        }
+        let Some((ip_hex, port_hex)) = local.split_once(':') else {
+            continue;
+        };
+        let Ok(port) = u16::from_str_radix(port_hex, 16) else {
+            continue;
+        };
+        let listening = if tcp {
+            state.eq_ignore_ascii_case("0A")
+        } else {
+            let rem_port = rem
+                .split_once(':')
+                .and_then(|(_, p)| u16::from_str_radix(p, 16).ok());
+            state.eq_ignore_ascii_case("07") && port != 0 && rem_port == Some(0)
+        };
+        if !listening {
+            continue;
+        }
+        let addr = if ipv6 {
+            decode_proc_ipv6(ip_hex).map(|ip| format!("[{ip}]:{port}"))
+        } else {
+            decode_proc_ipv4(ip_hex).map(|ip| format!("{ip}:{port}"))
+        };
+        if let Some(endpoint) = addr {
+            if tcp {
+                out.push(endpoint);
+            } else {
+                out.push(format!("udp:{endpoint}"));
+            }
+        }
+    }
+    out
+}
+
+fn decode_proc_ipv4(hex: &str) -> Option<Ipv4Addr> {
+    if hex.len() != 8 {
+        return None;
+    }
+    let val = u32::from_str_radix(hex, 16).ok()?;
+    Some(Ipv4Addr::from(val.to_ne_bytes()))
+}
+
+fn decode_proc_ipv6(hex: &str) -> Option<Ipv6Addr> {
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut octets = [0u8; 16];
+    for i in 0..4usize {
+        let start = i.saturating_mul(8);
+        let end = start.saturating_add(8);
+        let word = u32::from_str_radix(hex.get(start..end)?, 16).ok()?;
+        let bytes = word.to_ne_bytes();
+        let dst_start = i.saturating_mul(4);
+        if let Some(slot) = octets.get_mut(dst_start..dst_start.saturating_add(4)) {
+            slot.copy_from_slice(&bytes);
+        }
+    }
+    Some(Ipv6Addr::from(octets))
+}
+
+/// Parses `/proc/locks` for held locks owned by `pid` (or inherited
+/// `FLOCK`/`OFDLCK` locks matching an open regular file descriptor of `pid`).
+///
+/// Returns `(total_locks, flock_locks, optional_details)`.
+pub(crate) fn parse_proc_locks(
+    text: &str,
+    pid: u32,
+    file_dev_inos: &BTreeMap<(u64, u64, u64), String>,
+    include_details: bool,
+) -> (usize, usize, Vec<String>) {
+    let mut total = 0usize;
+    let mut flocks = 0usize;
+    let mut details = Vec::new();
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let Some(_ordinal) = it.next() else { continue };
+        let Some(kind) = it.next() else { continue };
+        // `1: -> POSIX ...` indicates a process blocked waiting on a lock, not holding it.
+        if kind == "->" {
+            continue;
+        }
+        let Some(_mode) = it.next() else { continue };
+        let Some(access) = it.next() else { continue };
+        let Some(owner_str) = it.next() else { continue };
+        let Some(dev_ino_str) = it.next() else {
+            continue;
+        };
+        let owner_matches = owner_str.parse::<u32>().ok() == Some(pid);
+        let dev_ino = parse_lock_dev_ino(dev_ino_str);
+        let inherited_match = !owner_matches
+            && matches!(kind, "FLOCK" | "OFDLCK")
+            && dev_ino.is_some_and(|key| file_dev_inos.contains_key(&key));
+        if !owner_matches && !inherited_match {
+            continue;
+        }
+        total = total.saturating_add(1);
+        if kind == "FLOCK" {
+            flocks = flocks.saturating_add(1);
+        }
+        if include_details {
+            let path = dev_ino
+                .and_then(|key| file_dev_inos.get(&key))
+                .map_or(dev_ino_str, String::as_str);
+            details.push(format!("{kind} {access} {path}"));
+        }
+    }
+    (total, flocks, details)
+}
+
+fn parse_lock_dev_ino(s: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = s.split(':');
+    let maj = u64::from_str_radix(parts.next()?, 16).ok()?;
+    let min = u64::from_str_radix(parts.next()?, 16).ok()?;
+    let ino = parts.next()?.parse::<u64>().ok()?;
+    Some((maj, min, ino))
+}
+
+// ---- deadlock autopsy ----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PipeEnd {
+    Read,
+    Write,
+    ReadWrite,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SyscallInfo {
+    pub(crate) name: String,
+    pub(crate) fd: Option<u32>,
+    pub(crate) wait_target_pid: Option<i32>,
+}
+
+/// Parses `/proc/<pid>/syscall` for x86-64 and aarch64 Linux.
+pub(crate) fn parse_syscall(text: &str) -> Option<SyscallInfo> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == "running" {
+        return None;
+    }
+    let cols: Vec<&str> = trimmed.split_whitespace().collect();
+    let nr: i64 = cols.first()?.parse().ok()?;
+    if nr < 0 {
+        return None;
+    }
+    let arg0 = cols.get(1).and_then(|s| parse_hex_u64(s));
+    let arg1 = cols.get(2).and_then(|s| parse_hex_u64(s));
+    Some(decode_syscall(nr, arg0, arg1))
+}
+
+fn parse_hex_u64(s: &str) -> Option<u64> {
+    let hex = s.strip_prefix("0x").unwrap_or(s);
+    u64::from_str_radix(hex, 16).ok()
+}
+
+fn arg_as_fd(arg: Option<u64>) -> Option<u32> {
+    u32::try_from(arg?).ok()
+}
+
+fn arg_as_signed_pid(arg: Option<u64>) -> Option<i32> {
+    let raw = arg?;
+    let signed = i64::from_ne_bytes(raw.to_ne_bytes());
+    i32::try_from(signed).ok()
+}
+
+#[cfg(target_arch = "x86_64")]
+fn decode_syscall(nr: i64, arg0: Option<u64>, arg1: Option<u64>) -> SyscallInfo {
+    match nr {
+        0 => SyscallInfo {
+            name: String::from("read"),
+            fd: arg_as_fd(arg0),
+            wait_target_pid: None,
+        },
+        1 => SyscallInfo {
+            name: String::from("write"),
+            fd: arg_as_fd(arg0),
+            wait_target_pid: None,
+        },
+        19 => SyscallInfo {
+            name: String::from("readv"),
+            fd: arg_as_fd(arg0),
+            wait_target_pid: None,
+        },
+        20 => SyscallInfo {
+            name: String::from("writev"),
+            fd: arg_as_fd(arg0),
+            wait_target_pid: None,
+        },
+        61 => SyscallInfo {
+            name: String::from("wait4"),
+            fd: None,
+            wait_target_pid: arg_as_signed_pid(arg0),
+        },
+        247 => SyscallInfo {
+            name: String::from("waitid"),
+            fd: None,
+            // P_PID == 1 -> arg1 is the target pid; otherwise any child (-1).
+            wait_target_pid: if arg0 == Some(1) {
+                arg_as_signed_pid(arg1)
+            } else {
+                Some(-1)
+            },
+        },
+        7 => simple_syscall("poll"),
+        23 => simple_syscall("select"),
+        35 => simple_syscall("nanosleep"),
+        202 => simple_syscall("futex"),
+        230 => simple_syscall("clock_nanosleep"),
+        232 => simple_syscall("epoll_wait"),
+        270 => simple_syscall("pselect6"),
+        271 => simple_syscall("ppoll"),
+        275 => simple_syscall("splice"),
+        281 => simple_syscall("epoll_pwait"),
+        other => simple_syscall(&format!("syscall_{other}")),
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn decode_syscall(nr: i64, arg0: Option<u64>, arg1: Option<u64>) -> SyscallInfo {
+    match nr {
+        63 => SyscallInfo {
+            name: String::from("read"),
+            fd: arg_as_fd(arg0),
+            wait_target_pid: None,
+        },
+        64 => SyscallInfo {
+            name: String::from("write"),
+            fd: arg_as_fd(arg0),
+            wait_target_pid: None,
+        },
+        65 => SyscallInfo {
+            name: String::from("readv"),
+            fd: arg_as_fd(arg0),
+            wait_target_pid: None,
+        },
+        66 => SyscallInfo {
+            name: String::from("writev"),
+            fd: arg_as_fd(arg0),
+            wait_target_pid: None,
+        },
+        260 => SyscallInfo {
+            name: String::from("wait4"),
+            fd: None,
+            wait_target_pid: arg_as_signed_pid(arg0),
+        },
+        95 => SyscallInfo {
+            name: String::from("waitid"),
+            fd: None,
+            wait_target_pid: if arg0 == Some(1) {
+                arg_as_signed_pid(arg1)
+            } else {
+                Some(-1)
+            },
+        },
+        22 => simple_syscall("epoll_pwait"),
+        72 => simple_syscall("pselect6"),
+        73 => simple_syscall("ppoll"),
+        76 => simple_syscall("splice"),
+        98 => simple_syscall("futex"),
+        101 => simple_syscall("nanosleep"),
+        115 => simple_syscall("clock_nanosleep"),
+        other => simple_syscall(&format!("syscall_{other}")),
+    }
+}
+
+fn simple_syscall(name: &str) -> SyscallInfo {
+    SyscallInfo {
+        name: name.to_owned(),
+        fd: None,
+        wait_target_pid: None,
+    }
+}
+
+/// Parses `flags:` (octal) from `/proc/<pid>/fdinfo/<fd>` into read/write end.
+fn parse_fdinfo_pipe_end(text: &str) -> PipeEnd {
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("flags:")
+            && let Ok(flags) = u32::from_str_radix(rest.trim(), 8)
+        {
+            return match flags & 0o3 {
+                0 => PipeEnd::Read,
+                1 => PipeEnd::Write,
+                _ => PipeEnd::ReadWrite,
+            };
+        }
+    }
+    PipeEnd::ReadWrite
+}
+
+fn read_pipe_fds(pid: u32) -> BTreeMap<u32, (u64, PipeEnd)> {
+    let mut pipes = BTreeMap::new();
+    let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return pipes;
+    };
+    let mut scanned = 0usize;
+    for entry in entries.flatten() {
+        if scanned >= MAX_FDS_PER_PROC {
+            break;
+        }
+        scanned = scanned.saturating_add(1);
+        let Some(fd_num) = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(link) = fs::read_link(entry.path()) else {
+            continue;
+        };
+        let Some(inode) = parse_pipe_inode(&link.to_string_lossy()) else {
+            continue;
+        };
+        let end = read_bounded(format!("/proc/{pid}/fdinfo/{fd_num}"), SMALL_PROC_MAX)
+            .map_or(PipeEnd::ReadWrite, |raw| {
+                parse_fdinfo_pipe_end(&String::from_utf8_lossy(&raw))
+            });
+        pipes.insert(fd_num, (inode, end));
+    }
+    pipes
+}
+
+/// Snapshots `/proc/<pid>/syscall`, `/proc/<pid>/wchan`, `/proc/<pid>/stat`,
+/// and pipe fds for one live descendant right before timeout cleanup.
+pub(crate) fn snapshot_blocked_proc(p: &Proc) -> BlockedProc {
+    let syscall = read_bounded(format!("/proc/{}/syscall", p.pid), SMALL_PROC_MAX)
+        .and_then(|raw| parse_syscall(&String::from_utf8_lossy(&raw)));
+    let wchan = read_bounded(format!("/proc/{}/wchan", p.pid), SMALL_PROC_MAX)
+        .map_or_else(String::new, |raw| {
+            String::from_utf8_lossy(&raw).trim().to_owned()
+        });
+    let pipe_fds = read_pipe_fds(p.pid);
+
+    let mut read_set = BTreeSet::new();
+    let mut write_set = BTreeSet::new();
+    for &(inode, end) in pipe_fds.values() {
+        match end {
+            PipeEnd::Read => {
+                read_set.insert(inode);
+            }
+            PipeEnd::Write => {
+                write_set.insert(inode);
+            }
+            PipeEnd::ReadWrite => {
+                read_set.insert(inode);
+                write_set.insert(inode);
+            }
+        }
+    }
+
+    let blocked_pipe_inode = resolve_blocked_pipe(syscall.as_ref(), &wchan, &pipe_fds);
+    BlockedProc {
+        pid: p.pid,
+        ppid: p.ppid,
+        comm: p.comm.clone(),
+        state: p.state,
+        syscall: syscall.as_ref().map(|s| s.name.clone()),
+        syscall_fd: syscall.as_ref().and_then(|s| s.fd),
+        wait_target_pid: syscall.as_ref().and_then(|s| s.wait_target_pid),
+        blocked_pipe_inode,
+        wchan,
+        pipe_read_inodes: read_set.into_iter().collect(),
+        pipe_write_inodes: write_set.into_iter().collect(),
+    }
+}
+
+fn resolve_blocked_pipe(
+    syscall: Option<&SyscallInfo>,
+    wchan: &str,
+    pipe_fds: &BTreeMap<u32, (u64, PipeEnd)>,
+) -> Option<u64> {
+    if let Some(sc) = syscall
+        && matches!(sc.name.as_str(), "write" | "writev" | "read" | "readv")
+        && let Some(fd) = sc.fd
+        && let Some(&(inode, _)) = pipe_fds.get(&fd)
+    {
+        return Some(inode);
+    }
+    if wchan.contains("pipe_write") {
+        let mut writes = pipe_fds
+            .values()
+            .filter(|&&(_, end)| matches!(end, PipeEnd::Write | PipeEnd::ReadWrite))
+            .map(|&(ino, _)| ino);
+        return writes.next();
+    }
+    if wchan.contains("pipe_read") {
+        let mut reads = pipe_fds
+            .values()
+            .filter(|&&(_, end)| matches!(end, PipeEnd::Read | PipeEnd::ReadWrite))
+            .map(|&(ino, _)| ino);
+        return reads.next();
+    }
+    None
+}
+
+fn is_write_blocked(p: &BlockedProc) -> bool {
+    p.blocked_pipe_inode.is_some()
+        && (matches!(p.syscall.as_deref(), Some("write" | "writev"))
+            || p.wchan.contains("pipe_write"))
+}
+
+fn is_read_blocked(p: &BlockedProc) -> bool {
+    p.blocked_pipe_inode.is_some()
+        && (matches!(p.syscall.as_deref(), Some("read" | "readv")) || p.wchan.contains("pipe_read"))
+}
+
+fn is_wait_blocked(p: &BlockedProc) -> bool {
+    matches!(p.syscall.as_deref(), Some("wait4" | "waitid")) || p.wchan.contains("do_wait")
+}
+
+/// Analyzes snapshotted live descendants and any subreap-held `--pipe-delay-ms`
+/// pipes to detect pipe-write/read + `wait4`/`waitid` deadlock cycles and pipe
+/// backpressure stalls.
+pub(crate) fn analyze_deadlock(
+    procs: &[BlockedProc],
+    held_subreap_pipes: &[(u64, &'static str)],
+) -> DeadlockAutopsy {
+    let by_pid: BTreeMap<u32, &BlockedProc> = procs.iter().map(|p| (p.pid, p)).collect();
+    let held_map: BTreeMap<u64, &'static str> = held_subreap_pipes.iter().copied().collect();
+    let mut readers: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+    let mut writers: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
+    for p in procs {
+        for &ino in &p.pipe_read_inodes {
+            readers.entry(ino).or_default().push(p.pid);
+        }
+        for &ino in &p.pipe_write_inodes {
+            writers.entry(ino).or_default().push(p.pid);
+        }
+    }
+
+    let edges = build_wait_edges(procs, &by_pid, &held_map, &readers, &writers);
+    let mut pipes: BTreeSet<u64> = edges.iter().filter_map(|e| e.pipe_inode).collect();
+    for p in procs {
+        if let Some(ino) = p.blocked_pipe_inode {
+            pipes.insert(ino);
+        }
+    }
+
+    if let Some(cycle) = find_pipe_cycle(&edges) {
+        let has_wait = cycle.iter().any(|e| e.relation == "wait_child");
+        let kind = if has_wait {
+            "pipe_wait_cycle"
+        } else {
+            "pipe_mutual_deadlock"
+        };
+        let summary = format_cycle_summary(&cycle, &by_pid);
+        return DeadlockAutopsy {
+            detected: true,
+            kind: String::from(kind),
+            summary,
+            pipes: pipes.into_iter().collect(),
+            processes: procs.to_vec(),
+            edges,
+        };
+    }
+
+    if let Some(edge) = edges.iter().find(|e| e.relation == "pipe_delay_held")
+        && let Some(ino) = edge.pipe_inode
+        && let Some(p) = by_pid.get(&edge.from_pid)
+    {
+        let stream = held_map.get(&ino).copied().unwrap_or("pipe");
+        let summary = format!(
+            "pid {} ({}) blocked in {} on pipe:[{ino}] (subreap {stream} held by --pipe-delay-ms)",
+            p.pid,
+            p.comm,
+            p.syscall.as_deref().unwrap_or("write")
+        );
+        return DeadlockAutopsy {
+            detected: true,
+            kind: String::from("pipe_delay_stall"),
+            summary,
+            pipes: pipes.into_iter().collect(),
+            processes: procs.to_vec(),
+            edges,
+        };
+    }
+
+    if let Some(edge) = edges.iter().find(|e| {
+        matches!(
+            e.relation.as_str(),
+            "pipe_write_blocked" | "pipe_read_blocked"
+        )
+    }) && let Some(ino) = edge.pipe_inode
+        && let Some(from) = by_pid.get(&edge.from_pid)
+    {
+        let peer_desc = edge
+            .to_pid
+            .and_then(|q| by_pid.get(&q))
+            .map_or_else(String::new, |q| {
+                format!(
+                    " while pid {} ({}) holds the peer end in {}",
+                    q.pid,
+                    q.comm,
+                    q.syscall.as_deref().unwrap_or(&q.wchan)
+                )
+            });
+        let summary = format!(
+            "pid {} ({}) blocked in {} on pipe:[{ino}]{peer_desc}",
+            from.pid,
+            from.comm,
+            from.syscall.as_deref().unwrap_or("pipe I/O")
+        );
+        return DeadlockAutopsy {
+            detected: true,
+            kind: String::from("pipe_stall"),
+            summary,
+            pipes: pipes.into_iter().collect(),
+            processes: procs.to_vec(),
+            edges,
+        };
+    }
+
+    DeadlockAutopsy {
+        detected: false,
+        kind: String::from("none"),
+        summary: String::new(),
+        pipes: pipes.into_iter().collect(),
+        processes: procs.to_vec(),
+        edges,
+    }
+}
+
+fn build_wait_edges(
+    procs: &[BlockedProc],
+    by_pid: &BTreeMap<u32, &BlockedProc>,
+    held_map: &BTreeMap<u64, &'static str>,
+    readers: &BTreeMap<u64, Vec<u32>>,
+    writers: &BTreeMap<u64, Vec<u32>>,
+) -> Vec<WaitEdge> {
+    let mut edges = Vec::new();
+    for p in procs {
+        if is_write_blocked(p)
+            && let Some(ino) = p.blocked_pipe_inode
+        {
+            if held_map.contains_key(&ino) {
+                edges.push(WaitEdge {
+                    from_pid: p.pid,
+                    to_pid: None,
+                    relation: String::from("pipe_delay_held"),
+                    pipe_inode: Some(ino),
+                });
+            }
+            for &reader_pid in readers.get(&ino).map(Vec::as_slice).unwrap_or_default() {
+                if reader_pid != p.pid {
+                    edges.push(WaitEdge {
+                        from_pid: p.pid,
+                        to_pid: Some(reader_pid),
+                        relation: String::from("pipe_write_blocked"),
+                        pipe_inode: Some(ino),
+                    });
+                }
+            }
+        } else if is_read_blocked(p)
+            && let Some(ino) = p.blocked_pipe_inode
+        {
+            for &writer_pid in writers.get(&ino).map(Vec::as_slice).unwrap_or_default() {
+                if writer_pid != p.pid {
+                    edges.push(WaitEdge {
+                        from_pid: p.pid,
+                        to_pid: Some(writer_pid),
+                        relation: String::from("pipe_read_blocked"),
+                        pipe_inode: Some(ino),
+                    });
+                }
+            }
+        }
+        if is_wait_blocked(p) {
+            if let Some(target) = p.wait_target_pid
+                && let Ok(target_u32) = u32::try_from(target)
+                && target_u32 > 0
+                && by_pid.contains_key(&target_u32)
+            {
+                edges.push(WaitEdge {
+                    from_pid: p.pid,
+                    to_pid: Some(target_u32),
+                    relation: String::from("wait_child"),
+                    pipe_inode: None,
+                });
+            } else {
+                for c in procs.iter().filter(|c| c.ppid == p.pid) {
+                    edges.push(WaitEdge {
+                        from_pid: p.pid,
+                        to_pid: Some(c.pid),
+                        relation: String::from("wait_child"),
+                        pipe_inode: None,
+                    });
+                }
+            }
+        }
+    }
+    edges
+}
+
+/// Finds a directed wait-for cycle containing at least one pipe edge.
+fn find_pipe_cycle(edges: &[WaitEdge]) -> Option<Vec<WaitEdge>> {
+    let mut adj: BTreeMap<u32, Vec<&WaitEdge>> = BTreeMap::new();
+    for e in edges {
+        if e.to_pid.is_some() {
+            adj.entry(e.from_pid).or_default().push(e);
+        }
+    }
+    for start in edges
+        .iter()
+        .filter(|e| e.pipe_inode.is_some() && e.to_pid.is_some())
+    {
+        let mut stack: Vec<(u32, Vec<WaitEdge>)> = vec![(start.to_pid?, vec![start.clone()])];
+        let mut visited = BTreeSet::new();
+        while let Some((curr, path)) = stack.pop() {
+            if curr == start.from_pid {
+                return Some(path);
+            }
+            if !visited.insert(curr) {
+                continue;
+            }
+            for &next_edge in adj.get(&curr).map(Vec::as_slice).unwrap_or_default() {
+                if let Some(next_pid) = next_edge.to_pid {
+                    let mut next_path = path.clone();
+                    next_path.push(next_edge.clone());
+                    stack.push((next_pid, next_path));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn format_cycle_summary(cycle: &[WaitEdge], by_pid: &BTreeMap<u32, &BlockedProc>) -> String {
+    let mut parts = Vec::new();
+    for e in cycle {
+        let from_name = by_pid.get(&e.from_pid).map_or("?", |p| p.comm.as_str());
+        let to_desc = e.to_pid.map_or_else(
+            || String::from("subreap"),
+            |to| {
+                let to_name = by_pid.get(&to).map_or("?", |p| p.comm.as_str());
+                format!("pid {to} ({to_name})")
+            },
+        );
+        match (e.relation.as_str(), e.pipe_inode) {
+            ("pipe_write_blocked", Some(ino)) => parts.push(format!(
+                "pid {} ({from_name}) blocked in write on pipe:[{ino}] (read end held by {to_desc})",
+                e.from_pid
+            )),
+            ("pipe_read_blocked", Some(ino)) => parts.push(format!(
+                "pid {} ({from_name}) blocked in read on pipe:[{ino}] (write end held by {to_desc})",
+                e.from_pid
+            )),
+            ("wait_child", _) => {
+                let sc = by_pid
+                    .get(&e.from_pid)
+                    .and_then(|p| p.syscall.as_deref())
+                    .unwrap_or("wait");
+                parts.push(format!(
+                    "pid {} ({from_name}) blocked in {sc} waiting on {to_desc}",
+                    e.from_pid
+                ));
+            }
+            (rel, _) => parts.push(format!("pid {} ({from_name}) {rel} -> {to_desc}", e.from_pid)),
+        }
+    }
+    parts.join("; ")
 }
 
 #[cfg(test)]
@@ -172,9 +1166,6 @@ mod tests {
 
     #[test]
     fn starttime_is_field_22_whatever_the_name_holds() {
-        // A name that imitates the fields after it, with spaces, nested
-        // parentheses and a fake ") S 99 (" in the middle: the last `)` is
-        // the kernel's, so the real fields are still found.
         for comm in [
             "plain",
             "two words",
@@ -200,7 +1191,6 @@ mod tests {
 
     #[test]
     fn a_stat_line_without_a_usable_starttime_is_refused() {
-        // Cut off before field 22, or a field 22 that is not a number.
         assert!(parse_stat("4242 (x) S 17 1 1 0 -1 4194560 10 0 0 0 1 2 0 0 20 0 1 0").is_none());
         assert!(parse_stat(&stat_line(4242, "x", 'S', 17, "soon")).is_none());
         assert!(parse_stat(&stat_line(4242, "x", 'S', 17, "-5")).is_none());
@@ -244,6 +1234,143 @@ mod tests {
     }
 
     #[test]
+    fn allowlisted_test_attribution_ignores_secrets_and_respects_priority() {
+        let raw = b"SECRET_TOKEN=topsecret\0PYTEST_CURRENT_TEST=tests/a.py::t1\0NEXTEST_TEST_NAME=net::leaks_helper\0AWS_SECRET=nope\0";
+        assert_eq!(
+            parse_attributed_test(raw).as_deref(),
+            Some("net::leaks_helper")
+        );
+        assert_eq!(parse_attributed_test(b"SECRET=1\0HOME=/root\0"), None);
+        assert_eq!(
+            parse_attributed_test(b"GO_TEST_NAME=TestLeak\0").as_deref(),
+            Some("TestLeak")
+        );
+        assert_eq!(
+            parse_attributed_test(b"CARGO_TEST_NAME=foo::bar\0").as_deref(),
+            Some("foo::bar")
+        );
+        assert_eq!(
+            parse_attributed_test(b"JEST_CURRENT_TEST=suite > case\0").as_deref(),
+            Some("suite > case")
+        );
+        assert_eq!(parse_attributed_test(b"NEXTEST_TEST_NAME=   \0"), None);
+    }
+
+    #[test]
+    fn parses_vm_rss_and_proc_net_ipv4_ipv6_tcp_and_udp() {
+        let status = "Name:\tworker\nPid:\t42\nVmRSS:\t   14540 kB\nThreads:\t1\n";
+        assert_eq!(parse_vm_rss_kib(status), Some(14_540));
+
+        let inodes = BTreeSet::from([111u64, 222u64, 333u64]);
+        let tcp4 = "  sl  local_address rem_address st tx rx tr tm retrnsmt uid timeout inode\n\
+                       0: 0100007F:C77F 00000000:0000 0A 00:00 00:00 0 1000 0 111 1 0\n\
+                       1: 0100007F:0050 0100007F:9999 01 00:00 00:00 0 1000 0 222 1 0\n";
+        assert_eq!(
+            parse_proc_net_listening(tcp4, false, true, &inodes),
+            vec!["127.0.0.1:51071"]
+        );
+
+        let tcp6 = "  sl local remote st tx rx tr tm ret uid to inode\n\
+                       0: 00000000000000000000000001000000:1F90 00000000000000000000000000000000:0000 0A 00:00 00:00 0 1000 0 222 1 0\n";
+        assert_eq!(
+            parse_proc_net_listening(tcp6, true, true, &inodes),
+            vec!["[::1]:8080"]
+        );
+
+        let udp4 = "  sl local remote st tx rx tr tm ret uid to inode\n\
+                       0: 0100007F:14E9 00000000:0000 07 00:00 00:00 0 1000 0 333 2 0\n";
+        assert_eq!(
+            parse_proc_net_listening(udp4, false, false, &inodes),
+            vec!["udp:127.0.0.1:5353"]
+        );
+    }
+
+    #[test]
+    fn parses_proc_locks_including_flock_and_skipping_waiters() {
+        let locks = "1: FLOCK  ADVISORY  WRITE 1234 103:01:80611012 0 EOF\n\
+                     2: -> POSIX  ADVISORY  WRITE 1234 103:01:80611012 0 EOF\n\
+                     3: OFDLCK ADVISORY  WRITE -1 103:01:999999 0 EOF\n";
+        let files = BTreeMap::from([
+            ((0x103, 1, 80_611_012), String::from("/tmp/a.lock")),
+            ((0x103, 1, 999_999), String::from("/tmp/ofd.lock")),
+        ]);
+        let (total, flocks, details) = parse_proc_locks(locks, 1234, &files, true);
+        assert_eq!((total, flocks), (2, 1));
+        assert_eq!(
+            details,
+            vec!["FLOCK WRITE /tmp/a.lock", "OFDLCK WRITE /tmp/ofd.lock"]
+        );
+    }
+
+    #[test]
+    fn deadlock_autopsy_detects_pipe_wait_cycle_and_pipe_delay_stall() {
+        let parent = BlockedProc {
+            pid: 100,
+            ppid: 1,
+            comm: "parent".into(),
+            state: 'S',
+            syscall: Some("wait4".into()),
+            syscall_fd: None,
+            wait_target_pid: Some(101),
+            blocked_pipe_inode: None,
+            wchan: "do_wait".into(),
+            pipe_read_inodes: vec![55555],
+            pipe_write_inodes: vec![],
+        };
+        let child = BlockedProc {
+            pid: 101,
+            ppid: 100,
+            comm: "child".into(),
+            state: 'S',
+            syscall: Some("write".into()),
+            syscall_fd: Some(1),
+            wait_target_pid: None,
+            blocked_pipe_inode: Some(55555),
+            wchan: "anon_pipe_write".into(),
+            pipe_read_inodes: vec![],
+            pipe_write_inodes: vec![55555],
+        };
+        let autopsy = analyze_deadlock(&[parent, child], &[]);
+        assert!(autopsy.detected);
+        assert_eq!(autopsy.kind, "pipe_wait_cycle");
+        assert!(autopsy.pipes.contains(&55555));
+        assert!(
+            autopsy.summary.contains("pipe:[55555]"),
+            "{}",
+            autopsy.summary
+        );
+        assert!(
+            autopsy.summary.contains("pid 101 (child)"),
+            "{}",
+            autopsy.summary
+        );
+        assert!(
+            autopsy.summary.contains("pid 100 (parent)"),
+            "{}",
+            autopsy.summary
+        );
+
+        let writer = BlockedProc {
+            pid: 200,
+            ppid: 1,
+            comm: "head".into(),
+            state: 'S',
+            syscall: Some("write".into()),
+            syscall_fd: Some(2),
+            wait_target_pid: None,
+            blocked_pipe_inode: Some(77777),
+            wchan: "anon_pipe_write".into(),
+            pipe_read_inodes: vec![],
+            pipe_write_inodes: vec![77777],
+        };
+        let stall = analyze_deadlock(&[writer], &[(77777, "stderr")]);
+        assert!(stall.detected);
+        assert_eq!(stall.kind, "pipe_delay_stall");
+        assert!(stall.summary.contains("pipe:[77777]"));
+        assert!(stall.summary.contains("--pipe-delay-ms"));
+    }
+
+    #[test]
     fn own_table_lists_this_process() {
         let me = std::process::id();
         assert!(snapshot().unwrap().iter().any(|q| q.pid == me));
@@ -265,7 +1392,6 @@ mod tests {
     fn ancestry_is_read_from_proc_and_follows_grandparents() {
         use std::process::{Command, Stdio};
         let me = std::process::id();
-        // sh (our child) starts sleep (our grandchild) and waits for it.
         let mut shell = Command::new("sh")
             .args(["-c", "sleep 30 & echo $! ; wait"])
             .stdout(Stdio::piped())
