@@ -1,15 +1,20 @@
 # subreap
 
-Run any command as a Linux **subreaper** and fail it when it leaves a process
-behind, including a process that closed stdin, stdout and stderr.
+Run any command as a Linux subreaper and fail it when it leaves a process
+behind, including one that closed stdin, stdout and stderr. A test runner
+that only watches those pipes reports the same command as clean.
 
 ```console
 $ subreap --kill-orphans -- sh -c '( sleep 30 <&- >&- 2>&- & ); exit 0'
-subreap: LEAK: command exited 0 and left 1 live and 0 zombie descendant(s); reaped 1, killed 1, 0 still running; 21 ms
-subreap:   live pid 3799107 ppid 3799091 comm sleep [reaped: signaled 15]
+subreap: LEAK: command exited 0 and left 1 live and 0 zombie descendant(s); reaped 1, killed 1, 0 still running; 19 ms
+subreap:   live pid 3137495 ppid 3137492 comm sleep [reaped: signaled 15]
 $ echo $?
 64
 ```
+
+The shell starts `sleep 30` with stdin, stdout and stderr closed, then exits
+0. Process ids and the `19 ms` are from this run. The leak counts, signal 15
+and exit 64 are what the command reports.
 
 One small binary, no dependencies, Rust, Linux only for now. It works on a
 Rust, Python, shell or any other test command, because it only looks at the
@@ -175,13 +180,14 @@ looks like subreap's. `--json` tells them apart (`command_exit`, `timed_out`).
 
 ### The report
 
-`--json` adds one line like this (wrapped here; it is one line):
+`--json` adds one JSON line after the human report (wrapped here; it is one
+line). This line is from a separate run of the same command:
 
 ```json
 {"command_exit":0,"command_signal":null,"timed_out":false,
  "leaked_live":1,"leaked_zombies":0,"ignored_zombies":0,"reaped":1,"killed":1,"survivors":0,
- "settled":0,"elapsed_ms":21,"pipe_capacity":null,"exit_code":64,
- "leaks":[{"pid":3799107,"ppid":3799091,"state":"live","comm":"sleep",
+ "settled":0,"elapsed_ms":19,"pipe_capacity":null,"exit_code":64,
+ "leaks":[{"pid":3137509,"ppid":3137505,"state":"live","comm":"sleep",
            "terminated":true,"wait_status":"signaled 15"}]}
 ```
 
