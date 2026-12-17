@@ -52,6 +52,7 @@ description = "Run a test command as a Linux subreaper and fail it when it leave
 readme = "README.md"
 keywords = ["testing", "ci", "subreaper", "orphan", "zombie"]
 categories = ["command-line-utilities", "development-tools::testing"]
+exclude = ["/docs/assets", "/.github", "/scripts"]
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.tar.gz"

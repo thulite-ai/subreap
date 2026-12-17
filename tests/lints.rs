@@ -449,7 +449,7 @@ const ALLOWED_TABLES: [&str; 11] = [
 ];
 /// Package keys that may appear: metadata, and nothing that adds a target, a
 /// build script or a file of the build (`build`, `links`, `include`, ...).
-const ALLOWED_PACKAGE_KEYS: [&str; 11] = [
+const ALLOWED_PACKAGE_KEYS: [&str; 12] = [
     "name",
     "version",
     "edition",
@@ -461,6 +461,7 @@ const ALLOWED_PACKAGE_KEYS: [&str; 11] = [
     "readme",
     "keywords",
     "categories",
+    "exclude",
 ];
 
 /// What is wrong with `manifest`, if anything.
