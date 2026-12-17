@@ -1678,7 +1678,7 @@ fn pipe_stall_lists_sleep_before_waiting_shell_in_summary_edges_and_html() {
             "--",
             "bash",
             "-c",
-            "head -c 1M /dev/zero | (sleep 5; cat)",
+            "yes | (sleep 5; cat)",
         ],
         &[],
     );
