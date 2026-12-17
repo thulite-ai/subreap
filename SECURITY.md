@@ -16,7 +16,9 @@ Only the latest release gets fixes.
   what the command can reach.
 - **It signals only processes below itself.** `--kill-orphans` and
   `--timeout-ms` send SIGTERM, SIGCONT and SIGKILL to processes found as
-  descendants of subreap's own pid in `/proc`, and to nothing else. It
+  descendants of subreap's own pid in `/proc` or members of its temporary
+  cgroup when containment is active. Hard cleanup can also signal that
+  entire subtree with `cgroup.kill`. For individual signals it
   refuses to signal pid 0, pid 1 or a negative pid, so it can never
   signal a process group or every process.
 - **A pid can be reused, and subreap checks for it.** Between reading `/proc`
@@ -27,7 +29,8 @@ Only the latest release gets fixes.
      and later);
   2. only then reads `/proc/<pid>/stat` again and requires the same start time
      (field 22) as when the process was listed, and a parent chain that still
-     leads to subreap's own pid. If either differs, it closes the pidfd and
+     leads to subreap's own pid or membership in the temporary cgroup.
+     If the identity or scope check fails, it closes the pidfd and
      sends nothing;
   3. sends SIGTERM, SIGCONT or SIGKILL through the pidfd
      (`pidfd_send_signal(2)`). The pidfd names one process: if that process
@@ -57,28 +60,35 @@ Only the latest release gets fixes.
   bidirectional override/isolate controls so a descendant cannot inject
   newlines, terminal escapes, or CI workflow commands (such as GitHub Actions
   `::error::...`) into logs.
-- **Arguments, raw open-file paths, and environment secrets stay out of
-  reports.**
+  Invalid UTF-8 bytes in names, arguments and attributed tests are shown
+  as `\xNN`. Literal backslashes are doubled. HTML uses escaped text
+  nodes, local links, native controls and a policy that blocks scripts.
+- **Reports can contain sensitive data.**
   - A leftover process's arguments can hold secrets, so the default report
     does not read or print `cmdline` unless `--show-args` is passed.
   - Held resource forensics reports safe aggregate counts and listening
     socket endpoints by default; raw filesystem paths of open files, deleted
     files, locks, and GPU devices stay out of reports unless `--show-resources`
     is passed.
-  - Test attribution reads `/proc/<pid>/environ` with a strict size bound and
-    extracts ONLY five allowlisted test-runner keys (`NEXTEST_TEST_NAME`,
-    `PYTEST_CURRENT_TEST`, `GO_TEST_NAME`, `CARGO_TEST_NAME`,
-    `JEST_CURRENT_TEST`). Every other environment variable is discarded
-    immediately and never stored or printed. Attribution is an untrusted hint:
-    a descendant can scrub or forge its own environment, and zombies have no
-    readable `/proc/<pid>/environ`.
+  - `attributed_test` is advisory only. It comes from the surviving
+    process's own `/proc/<pid>/environ`. A process can modify its own
+    environment, including test names. A bounded read retains values only
+    for `NEXTEST_TEST_NAME`, `PYTEST_CURRENT_TEST`, `GO_TEST_NAME`,
+    `CARGO_TEST_NAME` and `JEST_CURRENT_TEST`. Any such value could itself
+    contain sensitive text. Zombies have no readable environment.
+  - Evidence is unsigned. The command digest covers all arguments, even
+    when `--show-args` is off. A digest can reveal guesses about predictable
+    arguments. Review reports before sharing them.
 - **Optional cgroup v2 containment fails closed on `--cgroup require`.** When
   requested, `subreap` creates an ephemeral sub-cgroup under a writable
   delegated cgroup v2 subtree and binds the forked child into it inside
   `pre_exec` using only async-signal-safe `write(2)` of `"0"` to a
   close-on-exec `cgroup.procs` descriptor before `exec`. With `--cgroup
   require`, missing delegation exits 2 without running the command and never
-  silently degrades.
+  silently degrades. Automatic selection stays in the current leaf and
+  never uses a parent slice. Supply only a directory delegated to you
+  with `--cgroup-root`. If a temporary directory cannot be removed, its
+  `leftover_cgroup_path` is reported even when cleanup was not requested.
 - **`--tiny-pipe` copies the command's output through subreap.** The output is
   forwarded as it is read, never interpreted. A command can still block on a
   full pipe by design: that is what the mode is for.

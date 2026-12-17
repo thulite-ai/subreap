@@ -849,6 +849,9 @@ fn help_and_version_print_and_exit_0() {
     assert!(help.contains("--ignore-zombies"));
     assert!(help.contains("--show-args"));
     assert!(help.contains("--resources"));
+    assert!(help.contains("--no-resources"));
+    assert!(help.contains("--cgroup-root"));
+    assert!(help.contains("--html"));
     assert!(help.contains("--show-resources"));
     assert!(help.contains("--deadlock-autopsy"));
     assert!(help.contains("--timeline"));
@@ -1025,7 +1028,7 @@ while not os.path.exists(os.environ["READY"]) and time.monotonic() < end:
     assert_valid_json(&evidence_text);
 
     assert!(
-        human.contains("[leaked by net::leaks_helper]"),
+        human.contains("[advisory test net::leaks_helper]"),
         "missing attribution in human output:\n{human}"
     );
     assert!(
@@ -1368,7 +1371,7 @@ fn timeline_report_v2_and_evidence_v1_are_clean_and_fail_closed_on_bad_path() {
     let evidence_text = fs::read_to_string(&evidence_file).expect("evidence file");
     assert_valid_json(&evidence_text);
     assert!(evidence_text.contains("\"schema\":\"thulite-evidence-v1\""));
-    assert!(evidence_text.contains("\"outcome\":\"leak\""));
+    assert!(evidence_text.contains("\"outcome\":\"fail\""));
     assert!(evidence_text.contains("\"complete\":true"));
     assert!(evidence_text.contains("\"claims\":["));
     assert!(evidence_text.contains("\"non_claims\":["));
@@ -1467,4 +1470,368 @@ fn cgroup_v2_mode_enforces_require_and_collects_peaks_when_delegated() {
         !Path::new(cg_path).exists(),
         "ephemeral cgroup directory was not cleaned up: {cg_path}"
     );
+}
+
+/// Use independent standard-library parsers for both formats.
+fn check_files(code: &str, paths: &[&Path]) {
+    let out = Command::new("python3")
+        .args(["-c", code])
+        .args(paths)
+        .output()
+        .expect("run parser");
+    assert!(out.status.success(), "{}", stderr_text(&out));
+}
+
+#[test]
+fn canonical_receipt_is_stable_and_binds_policy_command_and_artifacts() {
+    let dir = scratch("canonical");
+    let ev = dir.join("receipt.json");
+    let rep = dir.join("report.json");
+    let html = dir.join("index.html");
+    let args = ["--evidence", ev.to_str().unwrap(), "--", "true"];
+    assert!(run(&args, &[]).0.status.success());
+    let first = fs::read(&ev).unwrap();
+    assert!(run(&args, &[]).0.status.success());
+    assert_eq!(first, fs::read(&ev).unwrap());
+    let (out, _) = run(
+        &[
+            "--report",
+            rep.to_str().unwrap(),
+            "--evidence",
+            ev.to_str().unwrap(),
+            "--html",
+            html.to_str().unwrap(),
+            "--",
+            "true",
+        ],
+        &[],
+    );
+    assert!(out.status.success());
+    assert!(fs::read_to_string(&ev).unwrap().contains(&format!(
+        r#""tool_version":"{}""#,
+        env!("CARGO_PKG_VERSION")
+    )));
+    check_files(
+        r"
+import json, sys, hashlib, pathlib
+def unique(pairs):
+    assert len(pairs) == len(dict(pairs))
+    return dict(pairs)
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+ev, report, html = map(pathlib.Path, sys.argv[1:])
+obj = json.loads(ev.read_bytes(), object_pairs_hook=unique)
+assert list(obj) == 'schema tool tool_version command outcome complete exit_code subjects claims non_claims details'.split()
+assert obj['schema'] == 'thulite-evidence-v1' and obj['tool'] == 'subreap'
+assert obj['command'] == 'run' and obj['outcome'] == 'pass'
+assert obj['complete'] is True and obj['exit_code'] == 0
+for key in ['claims', 'non_claims']:
+    assert obj[key] and all(isinstance(v, str) for v in obj[key])
+assert any('unsigned' in v for v in obj['non_claims'])
+policy = json.dumps(obj['details']['policy'], separators=(',', ':')).encode()
+expected = dict(command=digest(b'true\0'), policy=digest(policy),
+                report=digest(report.read_bytes()), html=digest(html.read_bytes()))
+assert [s['role'] for s in obj['subjects']] == sorted(expected)
+for s in obj['subjects']:
+    assert set(s) == {'role','name','sha256'} and s['name']
+    assert s['sha256'] == expected[s['role']]
+",
+        &[&ev, &rep, &html],
+    );
+    let (out, _) = run(
+        &[
+            "--html",
+            dir.to_str().unwrap(),
+            "--evidence",
+            ev.to_str().unwrap(),
+            "--",
+            "true",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(2));
+    assert!(stderr_text(&out).contains("cannot write html"));
+    assert!(
+        fs::read_to_string(&ev)
+            .unwrap()
+            .contains(r#""outcome":"unknown","complete":false,"exit_code":2"#)
+    );
+}
+
+const HTML_ORPHAN: &str = r"
+import os, socket, time
+pid = os.fork()
+if pid == 0:
+    os.closerange(0, 3)
+    with open('/proc/self/comm', 'wb') as f:
+        f.write(b'<script>\n\xff\\xff')
+    fd = open(os.environ['HELD'], 'w')
+    sock = socket.socket()
+    sock.bind(('127.0.0.1', 0))
+    sock.listen()
+    with open(os.environ['PIDFILE'], 'w') as f:
+        f.write(str(os.getpid()))
+    time.sleep(12)
+    os._exit(0)
+end = time.monotonic() + 5
+while not os.path.exists(os.environ['PIDFILE']) and time.monotonic() < end:
+    time.sleep(.01)
+";
+
+#[test]
+fn html_leak_escapes_proc_bytes_and_respects_disclosure_flags() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = scratch("html-leak");
+    let script = dir.join("fixture.py");
+    let pid = dir.join("pid");
+    let html = dir.join("leak.html");
+    let ev = dir.join("receipt.json");
+    let opened = dir.join("private-<script>&.txt");
+    fs::write(&script, HTML_ORPHAN).unwrap();
+    for visible in [false, true] {
+        let _guard = KillOnDrop(pid.clone());
+        fs::remove_file(&pid).ok();
+        let mut cmd = command(&["--kill-orphans", "--json", "--timeline"]);
+        if visible {
+            cmd.args(["--show-args", "--show-resources"]);
+        } else {
+            cmd.args(["--show-resources", "--no-resources"]);
+        }
+        let out = cmd
+            .arg("--html")
+            .arg(&html)
+            .arg("--evidence")
+            .arg(&ev)
+            .args(["--", "python3"])
+            .arg(&script)
+            .arg(std::ffi::OsStr::from_bytes(
+                b"secret-<script>alert('x')</script>\x1b\xfe\\xfe",
+            ))
+            .env(
+                "NEXTEST_TEST_NAME",
+                std::ffi::OsStr::from_bytes(b"case<&>\xfd\\xfd"),
+            )
+            .env("PIDFILE", &pid)
+            .env("HELD", &opened)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(64), "{}", stderr_text(&out));
+        let (human, json) = split_report(&out);
+        let page = fs::read_to_string(&html).unwrap();
+        assert!(gone(pid_from(&pid)));
+        assert!(page.contains(r#"class="node root""#) && page.contains(r#"class="node orphan""#));
+        assert!(page.contains("exit 0") && page.contains("branch adopted"));
+        assert!(page.contains(r"&lt;script&gt;\n\xff\\xff"));
+        assert!(page.contains(r"case&lt;&amp;&gt;\xfd\\xfd"));
+        assert!(human.contains(r"<script>\n\xff\\xff"));
+        assert!(human.contains(r"case<&>\xfd\\xfd"));
+        assert!(json.contains(r"<script>\n\\xff\\\\xff"));
+        for s in [&page, &human, &json, &fs::read_to_string(&ev).unwrap()] {
+            assert!(!s.contains(['\x1b', '�']));
+            assert_eq!(s.contains("secret-"), visible);
+            assert_eq!(s.contains("private-"), visible);
+        }
+        assert!(!page.contains("<script") && !page.contains("</script"));
+        assert_eq!(page.contains("open FDs"), visible);
+        assert_eq!(json.contains("\"resources\":"), visible);
+        if visible {
+            assert!(page.contains("RSS") && page.contains("listening 127.0.0.1:"));
+            assert!(page.contains("private-&lt;script&gt;&amp;.txt"));
+            assert!(
+                page.contains(
+                    r"secret-&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt;\x1b\xfe\\xfe"
+                )
+            );
+        }
+        check_files(
+            r"
+from pathlib import Path
+import json, sys, re, xml.etree.ElementTree as ET
+page = Path(sys.argv[1]).read_text()
+svg, = re.findall(r'<svg.*?</svg>', page, re.S)
+root = ET.fromstring(svg)
+assert len(root.findall('.//{*}g')) == 2
+assert not root.findall('.//{*}script')
+obj = json.loads(Path(sys.argv[2]).read_text())
+assert obj['outcome'] == 'fail'
+assert obj['details']['leaks'][0]['comm'] == r'<script>' + '\n' + r'\xff\\xff'
+",
+            &[&html, &ev],
+        );
+    }
+}
+
+#[test]
+fn pipe_stall_lists_sleep_before_waiting_shell_in_summary_edges_and_html() {
+    let dir = scratch("html-pipe");
+    let html = dir.join("stall.html");
+    let ev = dir.join("receipt.json");
+    let (out, _) = run(
+        &[
+            "--json",
+            "--timeout-ms=450",
+            "--kill-wait-ms=100",
+            "--html",
+            html.to_str().unwrap(),
+            "--evidence",
+            ev.to_str().unwrap(),
+            "--",
+            "bash",
+            "-c",
+            "head -c 1M /dev/zero | (sleep 5; cat)",
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(65), "{}", stderr_text(&out));
+    let (human, json) = split_report(&out);
+    let summary = human
+        .lines()
+        .find(|l| l.contains("AUTOPSY (pipe_stall)"))
+        .expect("pipe stall");
+    assert!(
+        summary.find("(sleep)").unwrap() < summary.find("(bash)").unwrap(),
+        "{summary}"
+    );
+    assert_eq!(number(&json, "survivors"), 0);
+    check_files(
+        r##"
+from pathlib import Path
+import sys, json, re, xml.etree.ElementTree as ET
+page = Path(sys.argv[1]).read_text()
+obj = json.loads(Path(sys.argv[2]).read_text())
+assert obj['outcome'] == 'unknown' and obj['complete'] is False and obj['exit_code'] == 65
+autopsy = obj['details']['deadlock_autopsy']
+assert autopsy['kind'] == 'pipe_stall' and 'pipe_stall' in page
+procs = {p['pid']: p for p in autopsy['processes']}
+edges = [e for e in autopsy['edges'] if e['relation'] == 'pipe_write_blocked']
+assert [procs[e['to_pid']]['comm'] for e in edges] == ['sleep', 'bash']
+assert procs[edges[1]['to_pid']]['syscall'] == 'wait4'
+tree, graph = [ET.fromstring(s) for s in re.findall(r'<svg.*?</svg>', page, re.S)]
+assert {int(n.attrib['data-pid']) for n in tree.findall('.//{*}g')} == set(procs)
+rows = graph.findall('./{*}g[@class="pipe-dependency"]')
+assert len(rows) == 2
+for row, edge in zip(rows, edges):
+    label = ' '.join(row.itertext())
+    assert row.find('./{*}path').attrib['marker-end'] == 'url(#tip)'
+    assert 'pipe:' + str(edge['pipe_inode']) in label and 'wchan ' + procs[edge['from_pid']]['wchan'] in label
+    assert 'PID ' + str(edge['from_pid']) in label and 'PID ' + str(edge['to_pid']) in label
+for link in re.findall(r'href="#([^"]+)"', page):
+    assert 'id="' + link + '"' in page
+"##,
+        &[&html, &ev],
+    );
+}
+
+#[test]
+fn unavailable_explicit_cgroup_falls_back_only_in_auto_mode() {
+    let dir = scratch("cg-unavailable");
+    let ev = dir.join("evidence.json");
+    for mode in ["auto", "require"] {
+        let (out, _) = run(
+            &[
+                "--cgroup-root",
+                dir.to_str().unwrap(),
+                "--cgroup",
+                mode,
+                "--json",
+                "--evidence",
+                ev.to_str().unwrap(),
+                "--",
+                "echo",
+                "ran",
+            ],
+            &[],
+        );
+        let human = stderr_text(&out);
+        let evidence = fs::read_to_string(&ev).unwrap();
+        assert!(evidence.contains(r#""outcome":"unknown","complete":false"#));
+        if mode == "require" {
+            assert_eq!(out.status.code(), Some(2));
+            assert_eq!(out.stdout, b"");
+            assert!(
+                human.contains("--cgroup-root")
+                    && human.contains("systemd-run --user --scope -p Delegate=yes")
+            );
+        } else {
+            assert!(out.status.success());
+            assert_eq!(out.stdout, b"ran\n");
+            assert!(human.contains("subreaper-only"));
+            assert!(report(&out).contains(r#""active":false"#));
+        }
+    }
+}
+
+struct RemoveCgroup(PathBuf);
+
+impl Drop for RemoveCgroup {
+    fn drop(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.0.exists() && Instant::now() < deadline {
+            if fs::remove_dir(&self.0).is_ok() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[test]
+fn occupied_cgroup_reports_its_path_until_the_survivor_exits() {
+    let dir = scratch("cg-leftover");
+    let pidfile = dir.join("pid");
+    let ev = dir.join("evidence.json");
+    let rep = dir.join("report.json");
+    let (probe, _) = run(&["--cgroup=require", "--json", "--", "true"], &[]);
+    if probe.status.code() == Some(2) {
+        // The synthetic test covers removal failures on non-delegated hosts.
+        assert!(stderr_text(&probe).contains("--cgroup require:"));
+        return;
+    }
+    let json = report(&probe);
+    let root = Path::new(field(&json, "path").trim_matches('"'))
+        .parent()
+        .unwrap();
+    assert!(!root.as_os_str().as_encoded_bytes().ends_with(b".slice"));
+    let (out, supervisor) = run(
+        &[
+            "--cgroup-root",
+            root.to_str().unwrap(),
+            "--json",
+            "--report",
+            rep.to_str().unwrap(),
+            "--evidence",
+            ev.to_str().unwrap(),
+            "--",
+            "sh",
+            "-c",
+            r#"sleep 10 <&- >&- 2>&- & echo $! > "$PIDFILE""#,
+        ],
+        &[("PIDFILE", &pidfile)],
+    );
+    let path = root.join(format!("subreap-{supervisor}-1"));
+    // Drop in reverse order on every assertion failure as well.
+    let remove = RemoveCgroup(path.clone());
+    let kill = KillOnDrop(pidfile);
+    assert_eq!(out.status.code(), Some(64), "{}", stderr_text(&out));
+    assert!(path.is_dir());
+    let (human, json) = split_report(&out);
+    assert!(human.contains(&format!("leftover_cgroup_path={}", path.display())));
+    assert_eq!(
+        field(&json, "leftover_cgroup_path").trim_matches('"'),
+        path.to_str().unwrap()
+    );
+    check_files(
+        r"
+import json, sys, pathlib
+rep, ev, path = map(pathlib.Path, sys.argv[1:])
+assert json.loads(rep.read_text())['cgroup']['leftover_cgroup_path'] == str(path)
+obj = json.loads(ev.read_text())
+assert obj['details']['leftover_cgroup_path'] == str(path)
+assert obj['complete'] is False and obj['outcome'] == 'fail'
+",
+        &[&rep, &ev, &path],
+    );
+    drop(kill);
+    drop(remove);
+    assert!(!path.exists(), "leftover test cgroup {}", path.display());
 }

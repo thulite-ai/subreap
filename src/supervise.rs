@@ -275,7 +275,8 @@ impl Tracker {
         &mut self,
         held_subreap_pipes: &[(u64, &'static str)],
     ) -> Result<DeadlockAutopsy, String> {
-        let live = self.live()?;
+        let mut live = self.live()?;
+        live.sort_unstable_by_key(|p| p.pid);
         let blocked: Vec<_> = live.iter().map(procfs::snapshot_blocked_proc).collect();
         let autopsy = procfs::analyze_deadlock(&blocked, held_subreap_pipes);
         if autopsy.detected {
@@ -421,6 +422,7 @@ impl Tracker {
 
 fn leak_of(p: &Proc, show_args: bool, inspect_resources: bool, show_resources: bool) -> Leak {
     let is_live = !p.is_zombie();
+    let mut metadata_complete = true;
     Leak {
         pid: p.pid,
         starttime: p.starttime,
@@ -430,16 +432,17 @@ fn leak_of(p: &Proc, show_args: bool, inspect_resources: bool, show_resources: b
         // Arguments stay out of the process unless the report will show them.
         // A zombie has no command line to read; its pid may be reused soon.
         cmdline: if show_args && is_live {
-            procfs::cmdline(p.pid)
+            procfs::cmdline(p.pid, &mut metadata_complete)
         } else {
             String::new()
         },
         // Allowlisted env keys only; zombies have no readable /proc/<pid>/environ.
         attributed_test: if is_live {
-            procfs::read_attributed_test(p.pid)
+            procfs::read_attributed_test(p.pid, &mut metadata_complete)
         } else {
             None
         },
+        metadata_complete,
         resources: if is_live && inspect_resources {
             Some(procfs::inspect_resources(
                 p.pid,
@@ -694,7 +697,7 @@ pub(crate) fn run(opts: &Options) -> Result<Report, String> {
 
     let mut active_cgroup = None;
     let mut unavailable_cgroup = None;
-    match CgroupHandle::setup(opts.cgroup, me)? {
+    match CgroupHandle::setup(opts.cgroup, me, opts.cgroup_root.as_deref())? {
         CgroupSetup::Off => {}
         CgroupSetup::Active { handle, procs_fd } => {
             sys::bind_child_to_cgroup(&mut cmd, procs_fd);
@@ -729,7 +732,7 @@ pub(crate) fn run(opts: &Options) -> Result<Report, String> {
             "cgroup_attached",
             format!(
                 "attached child pid {child_pid} to cgroup {}",
-                cg.path().display()
+                crate::report::proc_text(cg.path().as_os_str().as_encoded_bytes())
             ),
         );
         tracker.cgroup = Some(cg);
@@ -738,6 +741,7 @@ pub(crate) fn run(opts: &Options) -> Result<Report, String> {
 
     let outcome = wait_for_command(&mut child, deadline, &mut tracker)?;
     let mut report = Report {
+        command_pid: child_pid,
         timeout_ms: opts.timeout_ms,
         pipe_capacity: tiny.as_ref().map(|t| t.capacity),
         ..Report::default()
@@ -755,12 +759,12 @@ pub(crate) fn run(opts: &Options) -> Result<Report, String> {
         &mut report,
     )?;
 
-    report.survivors = tracker.live()?.len();
+    report.live_after = tracker.live()?.iter().map(Proc::ident).collect();
+    report.survivors = report.live_after.len();
     report.reaped = tracker.reaped;
     report.killed = tracker.signalled.len();
     if let Some(cg) = tracker.cgroup.as_mut() {
-        report.cgroup = Some(cg.snapshot_report(tracker.killed_via_cgroup));
-        cg.cleanup();
+        report.cgroup = Some(cg.finish(tracker.killed_via_cgroup));
     } else if let Some(cg_rep) = unavailable_cgroup {
         report.cgroup = Some(cg_rep);
     }

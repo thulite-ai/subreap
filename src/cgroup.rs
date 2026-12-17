@@ -8,7 +8,7 @@
 //! write permission fails closed (exit code 2).
 
 use crate::cli::CgroupMode;
-use crate::report::CgroupReport;
+use crate::report::{CgroupReport, escape_human};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::os::fd::OwnedFd;
@@ -40,13 +40,15 @@ pub(crate) enum CgroupSetup {
 pub(crate) struct CgroupHandle {
     mode: CgroupMode,
     path: PathBuf,
-    removed: bool,
+    cleanup_attempted: bool,
 }
 
 impl Drop for CgroupHandle {
     fn drop(&mut self) {
-        if !self.removed {
-            fs::remove_dir(&self.path).ok();
+        if !self.cleanup_attempted
+            && let Some(path) = self.cleanup()
+        {
+            eprintln!("subreap: leftover_cgroup_path={}", escape_human(&path));
         }
     }
 }
@@ -54,9 +56,26 @@ impl Drop for CgroupHandle {
 impl CgroupHandle {
     /// Verifies delegated cgroup v2 availability and creates an ephemeral
     /// sub-cgroup according to `mode`.
-    pub(crate) fn setup(mode: CgroupMode, supervisor_pid: u32) -> Result<CgroupSetup, String> {
+    pub(crate) fn setup(
+        mode: CgroupMode,
+        supervisor_pid: u32,
+        explicit: Option<&Path>,
+    ) -> Result<CgroupSetup, String> {
         if mode == CgroupMode::Off {
             return Ok(CgroupSetup::Off);
+        }
+        let root = Path::new(CGROUP_ROOT);
+        if let Some(dir) = explicit {
+            let canonical = match fs::canonicalize(dir) {
+                Ok(path) => path,
+                Err(e) => {
+                    return unavailable_or_err(
+                        mode,
+                        format!("cannot resolve --cgroup-root {} ({e})", dir.display()),
+                    );
+                }
+            };
+            return setup_at(mode, supervisor_pid, root, &canonical);
         }
         let proc_cg = match fs::read_to_string("/proc/self/cgroup") {
             Ok(text) => text,
@@ -64,7 +83,7 @@ impl CgroupHandle {
                 return unavailable_or_err(mode, format!("cannot read /proc/self/cgroup: {e}"));
             }
         };
-        setup_with_root(mode, supervisor_pid, Path::new(CGROUP_ROOT), &proc_cg)
+        setup_with_root(mode, supervisor_pid, root, &proc_cg)
     }
 
     /// The filesystem path of the ephemeral cgroup.
@@ -107,8 +126,8 @@ impl CgroupHandle {
         }
     }
 
-    /// Snapshots cgroup metrics into a portable [`CgroupReport`].
-    pub(crate) fn snapshot_report(&self, killed_via_cgroup: bool) -> CgroupReport {
+    /// Read metrics before removal, then report the actual cleanup result.
+    pub(crate) fn finish(&mut self, killed_via_cgroup: bool) -> CgroupReport {
         CgroupReport {
             mode: self.mode.as_str().to_owned(),
             active: true,
@@ -118,31 +137,24 @@ impl CgroupHandle {
             pids_peak: self.pids_peak(),
             populated: self.is_populated(),
             killed_via_cgroup,
+            leftover_cgroup_path: self.cleanup(),
         }
     }
 
     /// Removes the ephemeral cgroup directory once empty (`populated 0`),
     /// retrying briefly for asynchronous kernel css teardown.
-    pub(crate) fn cleanup(&mut self) {
-        if self.removed {
-            return;
-        }
+    fn cleanup(&mut self) -> Option<String> {
+        self.cleanup_attempted = true;
         let deadline = Instant::now().checked_add(Duration::from_millis(100));
         loop {
             match fs::remove_dir(&self.path) {
-                Ok(()) => {
-                    self.removed = true;
-                    return;
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    self.removed = true;
-                    return;
-                }
+                Ok(()) => return None,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
                 Err(_) => {
                     if self.is_populated() == Some(true)
                         || deadline.is_none_or(|d| Instant::now() >= d)
                     {
-                        return;
+                        return Some(self.path.to_string_lossy().into_owned());
                     }
                     thread::sleep(Duration::from_millis(5));
                 }
@@ -152,15 +164,32 @@ impl CgroupHandle {
 }
 
 fn unavailable_or_err(mode: CgroupMode, reason: String) -> Result<CgroupSetup, String> {
+    unavailable_with_path(mode, reason, None)
+}
+
+fn unavailable_with_path(
+    mode: CgroupMode,
+    mut reason: String,
+    leftover_cgroup_path: Option<String>,
+) -> Result<CgroupSetup, String> {
     match mode {
         CgroupMode::Require => Err(format!(
-            "--cgroup require: delegated writable cgroup v2 subtree unavailable ({reason})"
+            "--cgroup require: no writable delegated cgroup v2 leaf ({}). Use --cgroup-root <DIR> or systemd-run --user --scope -p Delegate=yes ...{}",
+            escape_human(&reason),
+            leftover_cgroup_path.map_or_else(String::new, |path| format!(
+                " leftover_cgroup_path={}",
+                escape_human(&path)
+            ))
         )),
         CgroupMode::Auto => Ok(CgroupSetup::Unavailable(CgroupReport {
             mode: String::from("auto"),
             active: false,
             path: None,
-            reason: Some(reason),
+            reason: Some({
+                reason.push_str(". Continuing in subreaper-only mode");
+                reason
+            }),
+            leftover_cgroup_path,
             memory_peak_bytes: None,
             pids_peak: None,
             populated: None,
@@ -192,54 +221,67 @@ fn setup_with_root(
         );
     };
     let current = join_cgroup_rel(root, rel);
-    if !can_write_procs(&current) {
+    setup_at(mode, supervisor_pid, root, &current)
+}
+
+fn setup_at(
+    mode: CgroupMode,
+    supervisor_pid: u32,
+    root: &Path,
+    current: &Path,
+) -> Result<CgroupSetup, String> {
+    let Some(parent) = candidate_parents(root, current).next() else {
         return unavailable_or_err(
             mode,
-            format!("cannot write to {}/cgroup.procs", current.display()),
+            format!(
+                "{} is not a writable delegated cgroup v2 leaf",
+                current.display()
+            ),
+        );
+    };
+    let seq = EPHEMERAL_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = parent.join(format!("subreap-{supervisor_pid}-{seq}"));
+    if let Err(e) = fs::create_dir(&path) {
+        return unavailable_or_err(
+            mode,
+            format!("cannot create a child in {} ({e})", parent.display()),
         );
     }
-
-    let candidates = candidate_parents(root, &current);
-    let mut last_err = String::from("no writable candidate parent cgroup");
-    for parent in candidates {
-        match create_ephemeral_child(mode, &parent, supervisor_pid) {
-            Ok((handle, procs_fd)) => return Ok(CgroupSetup::Active { handle, procs_fd }),
-            Err(e) => last_err = format!("{} ({e})", parent.display()),
-        }
-    }
-    unavailable_or_err(mode, last_err)
-}
-
-/// Chooses candidate parent directories for the ephemeral sub-cgroup.
-///
-/// Under Linux cgroup v2's "no internal processes" rule, a delegated leaf scope
-/// that already contains processes cannot enable `memory`/`pids` in its own
-/// `cgroup.subtree_control`, whereas its delegated parent slice often already
-/// has `memory`/`pids` enabled AND writable `cgroup.procs`. Preferring that
-/// delegated parent gives full `memory.peak` and `pids.peak` telemetry while
-/// falling back to `current` when only the leaf itself is delegated.
-fn candidate_parents(root: &Path, current: &Path) -> Vec<PathBuf> {
-    let current_has_subtree = has_subtree_controllers(current);
-    let mut out = Vec::new();
-    if current_has_subtree {
-        out.push(current.to_path_buf());
-    }
-    if let Some(parent) = current.parent()
-        && parent.starts_with(root)
-        && parent != root
-        && can_write_procs(parent)
-        && has_subtree_controllers(parent)
+    let mut handle = CgroupHandle {
+        mode,
+        path,
+        cleanup_attempted: false,
+    };
+    match OpenOptions::new()
+        .write(true)
+        .open(handle.path.join("cgroup.procs"))
     {
-        out.push(parent.to_path_buf());
+        Ok(file) => Ok(CgroupSetup::Active {
+            handle,
+            procs_fd: file.into(),
+        }),
+        Err(e) => unavailable_with_path(
+            mode,
+            format!("cannot open child cgroup.procs ({e})"),
+            handle.cleanup(),
+        ),
     }
-    if !current_has_subtree {
-        out.push(current.to_path_buf());
-    }
-    out
 }
 
-fn has_subtree_controllers(dir: &Path) -> bool {
-    fs::read_to_string(dir.join("cgroup.subtree_control")).is_ok_and(|s| !s.trim().is_empty())
+/// Never climb to a manager-owned ancestor, even if its controllers are
+/// enabled and writable. The current leaf may have no delegated controllers.
+fn candidate_parents<'a>(root: &Path, current: &'a Path) -> impl Iterator<Item = &'a Path> {
+    let eligible = current != root
+        && current.starts_with(root)
+        && !current
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        && current
+            .file_name()
+            .is_some_and(|name| !name.as_encoded_bytes().ends_with(b".slice"))
+        && current.join("cgroup.controllers").is_file()
+        && can_write_procs(current);
+    eligible.then_some(current).into_iter()
 }
 
 fn can_write_procs(dir: &Path) -> bool {
@@ -247,36 +289,6 @@ fn can_write_procs(dir: &Path) -> bool {
         .write(true)
         .open(dir.join("cgroup.procs"))
         .is_ok()
-}
-
-fn create_ephemeral_child(
-    mode: CgroupMode,
-    parent: &Path,
-    supervisor_pid: u32,
-) -> io::Result<(CgroupHandle, OwnedFd)> {
-    let seq = EPHEMERAL_SEQ.fetch_add(1, Ordering::Relaxed);
-    let name = format!("subreap-{supervisor_pid}-{seq}");
-    let path = parent.join(name);
-    fs::create_dir(&path)?;
-    let procs_file = match OpenOptions::new()
-        .write(true)
-        .open(path.join("cgroup.procs"))
-    {
-        Ok(f) => f,
-        Err(e) => {
-            fs::remove_dir(&path).ok();
-            return Err(e);
-        }
-    };
-    let procs_fd = OwnedFd::from(procs_file);
-    Ok((
-        CgroupHandle {
-            mode,
-            path,
-            removed: false,
-        },
-        procs_fd,
-    ))
 }
 
 fn join_cgroup_rel(root: &Path, rel: &str) -> PathBuf {
@@ -292,7 +304,7 @@ fn join_cgroup_rel(root: &Path, rel: &str) -> PathBuf {
 pub(crate) fn parse_proc_cgroup_v2(text: &str) -> Option<&str> {
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("0::") {
-            return Some(rest.trim());
+            return Some(rest);
         }
     }
     None
@@ -357,8 +369,8 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_delegated_tree_prefers_parent_with_subtree_controllers() {
-        let base = std::env::temp_dir().join(format!("subreap-cg-unit-{}", std::process::id()));
+    fn only_delegated_leaf_is_eligible_and_failed_removal_is_reported() {
+        let base = Path::new("target").join(format!("subreap-cg-unit-{}", std::process::id()));
         fs::remove_dir_all(&base).ok();
         let slice = base.join("user.slice");
         let scope = slice.join("leaf.scope");
@@ -369,8 +381,38 @@ mod tests {
         fs::write(scope.join("cgroup.procs"), "").unwrap();
         fs::write(scope.join("cgroup.subtree_control"), "").unwrap();
 
-        let candidates = candidate_parents(&base, &scope);
-        assert_eq!(candidates, vec![slice.clone(), scope.clone()]);
-        fs::remove_dir_all(&base).ok();
+        fs::write(slice.join("cgroup.controllers"), "memory pids").unwrap();
+        fs::write(scope.join("cgroup.controllers"), "").unwrap();
+        assert!(candidate_parents(&base, &scope).eq([&scope]));
+        assert_eq!(candidate_parents(&base, &slice).count(), 0);
+        assert_eq!(candidate_parents(&base, &base).count(), 0);
+        assert_eq!(
+            candidate_parents(&base, &scope.join("../leaf.scope")).count(),
+            0
+        );
+
+        let mut handle = CgroupHandle {
+            mode: CgroupMode::Auto,
+            path: scope.clone(),
+            cleanup_attempted: false,
+        };
+        fs::write(scope.join("cgroup.events"), "populated 1").unwrap();
+        let cg = handle.finish(false);
+        fs::remove_dir_all(&base).unwrap();
+        assert_eq!(cg.leftover_cgroup_path.as_deref(), scope.to_str());
+        let report = crate::report::Report {
+            command_exit: Some(0),
+            cgroup: Some(cg),
+            ..Default::default()
+        };
+        assert!(!report.is_complete());
+        assert!(
+            report
+                .human(crate::report::RenderOptions::default())
+                .contains(&format!("leftover_cgroup_path={}", scope.display()))
+        );
+        let key = format!("\"leftover_cgroup_path\":\"{}\"", scope.display());
+        assert!(report.json(false, false).contains(&key));
+        assert!(report.report_v2_json(false, false).contains(&key));
     }
 }

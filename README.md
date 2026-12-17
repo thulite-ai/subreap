@@ -2,16 +2,16 @@
 
 Run any command as a Linux subreaper (`PR_SET_CHILD_SUBREAPER`) and fail it
 when it leaves a process behind — even one that double-forked, called `setsid`,
-and closed stdin, stdout, and stderr. Attribute live leftovers to the guilty
-test, inspect held ports/locks/RSS before cleanup, and run a kernel-level
+and closed stdin, stdout, and stderr. See advisory test names for live
+leftovers, inspect held ports, locks and RSS before cleanup, and run a
 deadlock autopsy on timeout.
 
-### Catching a closed-stdio orphan with guilty test & held resource forensics
+### Catching a closed-stdio orphan and inspecting its resources
 
 ```console
 $ subreap --kill-orphans --timeline -- cargo nextest run
 subreap: LEAK: command exited 0 and left 1 live and 0 zombie descendant(s); reaped 1, killed 1, 0 still running; 74 ms
-subreap:   live pid 3362025 ppid 3361917 comm worker [leaked by net::leaks_helper] (closed stdio, 9.2 MiB RSS, listening 127.0.0.1:57937, 1 flock) [reaped: signaled 15]
+subreap:   live pid 3362025 ppid 3361917 comm worker [advisory test net::leaks_helper] (closed stdio, 9.2 MiB RSS, listening 127.0.0.1:57937, 1 flock, 2 open FDs) [reaped: signaled 15]
 subreap: timeline (observed supervisor transitions, not exhaustive fork tracing):
 subreap:   +    0 ms  command started (pid 3361960)
 subreap:   +   27 ms  command exited 0
@@ -23,11 +23,10 @@ $ echo $?
 64
 ```
 
-Measured live on Linux 7.3 (`NEXTEST_TEST_NAME=net::leaks_helper`, double-fork
-+ `setsid` + closed fds 0/1/2 + ephemeral `127.0.0.1:0` TCP listener + `flock`
-lock). A test runner that only watches stdout/stderr pipes reports the same
-run as a clean pass; `subreap` names the guilty test, the exact listening port,
-the held `flock`, the RSS, and cleans it up.
+This example shows a double fork followed by `setsid` and closing fds 0–2.
+The survivor still holds a TCP listener and a lock. `attributed_test` is
+advisory only. It comes from the surviving process's own
+`/proc/<pid>/environ`. A process can modify its own environment.
 
 ### Deadlock autopsy on `--timeout-ms` and `--pipe-delay-ms`
 
@@ -45,7 +44,30 @@ Right before bounded cleanup on timeout, `subreap` snapshots
 `/proc/<pid>/syscall`, `/proc/<pid>/wchan`, `/proc/<pid>/stat`, and pipe
 descriptors (`/proc/<pid>/fd` + `fdinfo`) for every live descendant to pinpoint
 pipe-write/read + `wait4`/`waitid` wait cycles and `--pipe-delay-ms` pipe
-stalls.
+stalls. For `pipe_stall` the summary and graph list all observed peer
+holders, with non-waiting leaves first. An inherited descriptor alone does
+not establish which process intended to use it.
+
+### Interactive process tree
+
+```sh
+subreap --html leak.html --kill-orphans -- sh -c 'sleep 10 </dev/null >/dev/null 2>&1 &'
+subreap --html stall.html --timeout-ms 450 -- bash -c 'head -c 1M /dev/zero | (sleep 5; cat)'
+```
+
+Open either file locally. Select any process or arrow endpoint to see its
+details, enlarge the tree, or expand the supervisor timeline. The page uses
+inline SVG and native browser controls, with no scripts or external assets.
+The tree shows the command and observed leaks, or the live snapshot at
+timeout. A dashed branch means that the original parent is absent.
+Short-lived processes may escape these snapshots.
+
+In the wait graph, each arrow runs from a blocked process to a peer or
+child. Pipe edges show the inode, operation and kernel wait channel.
+`pipe_wait_cycle` includes a child wait, while `pipe_mutual_deadlock` uses
+only pipe dependencies. `pipe_stall` and `wait_stall` describe waits at the
+deadline without a detected cycle. `pipe_delay_stall` identifies output
+held by the supervisor. A snapshot cannot prove a wait would last forever.
 
 One small binary, **zero external crates**, Rust, Linux only (`x86_64` and
 `aarch64`). Works on Rust, Python, Go, Node, shell, or any other test command.
@@ -131,8 +153,8 @@ When the command exits, `subreap`:
 2. inspects each live survivor *before* signalling/killing:
    - extracts allowlisted test-runner attribution (`NEXTEST_TEST_NAME`,
      `PYTEST_CURRENT_TEST`, `GO_TEST_NAME`, `CARGO_TEST_NAME`,
-     `JEST_CURRENT_TEST`) from a bounded read of `/proc/<pid>/environ` (never
-     reading or storing arbitrary env vars);
+     `JEST_CURRENT_TEST`) from a bounded read of `/proc/<pid>/environ` and discards
+     other keys;
    - inspects safe aggregate resource forensics (`stdio_closed`, `VmRSS`,
      listening TCP/UDP sockets, `flock`/POSIX/OFD locks, GPU devices
      `/dev/nvidia*` and `/dev/dri/render*`, deleted open files, and regular
@@ -144,7 +166,7 @@ When the command exits, `subreap`:
    sends SIGKILL (and uses `cgroup.kill` when `--cgroup` is active) and reaps
    them;
 5. prints a safe, control-character-escaped human summary (plus optional
-   `--timeline`, `--json`, `--report <FILE>`, and `--evidence <FILE>`).
+   `--timeline`, `--json`, `--report <FILE>`, `--html <FILE>` and `--evidence <FILE>`).
 
 ```sh
 subreap -- cargo test                                       # fail if anything outlives it
@@ -186,15 +208,37 @@ run-wrapper = "subreap"
 | `--tiny-pipe` | Give the command pipes for stdout and stderr shrunk to one page (`F_SETPIPE_SZ`, 4096 bytes on most machines), drained concurrently. |
 | `--pipe-delay-ms <N>` | Implies `--tiny-pipe`. Delay reading stdout/stderr for the first N ms (or until exit) so commands writing more than a page stall and deadlocks surface. |
 | `--resources` | Inspect safe held-resource summaries on live survivors (`closed stdio`, `RSS`, listening ports, locks, GPU devices, deleted files). On by default. |
-| `--show-resources` | Include raw open file, deleted file, lock, and GPU device paths in human and JSON reports. Off by default. |
+| `--no-resources` | Disable held-resource inspection, including raw paths. |
+| `--show-resources` | Enable resource inspection and include raw file, lock and GPU device paths in all reports. Off by default. |
 | `--deadlock-autopsy` | Snapshot `/proc/<pid>/syscall`, `wchan`, `stat`, and pipe descriptors right before timeout cleanup. Automatic on `--timeout-ms`. |
 | `--timeline` | Print monotonic `+  14 ms  ...` supervisor-observed lifecycle transitions (explicitly observed transitions, not exhaustive fork tracing). |
 | `--cgroup <MODE>` | Delegated cgroup v2 containment: `off` (default), `auto`, or `require`. Moves the child into an ephemeral sub-cgroup before `exec`, reads `memory.peak`, `pids.peak`, and `cgroup.events` (`populated`), and uses `cgroup.kill` on hard cleanup. `require` exits 2 if delegation is unavailable (never silently degrades). |
+| `--cgroup-root <DIR>` | Use this writable delegated directory under `/sys/fs/cgroup`. Implies `require` unless `auto` is specified. Conflicts with `off`. |
+| `--html <FILE>` | Write a single offline interactive HTML process tree, wait graph on timeout, and timeline. |
 | `--json` | Also print the backward-compatible report as one JSON line, last on stderr. |
 | `--report <FILE>` | Write clean versioned JSON (`schema_version: 2`) to `FILE`, independent of the wrapped command's stderr. Fails closed (exit 2) if unwritable. |
-| `--evidence <FILE>` | Write a `thulite-evidence-v1` JSON envelope (`outcome`, `complete`, `claims`, explicit machine-readable `non_claims`, and embedded v2 report) to `FILE`. |
+| `--evidence <FILE>` | Write a `thulite-evidence-v1` JSON envelope (`outcome`, `complete`, `claims`, explicit machine-readable `non_claims`, and structured `details`) to `FILE`. |
 | `--show-args` | Include each leftover's command-line arguments (`cmdline`) in reports. Off by default. |
-| `--quiet` | Print nothing on stderr for a clean pass (file outputs `--report` / `--evidence` are still written). |
+| `--quiet` | Print nothing on stderr for a clean pass (requested files are still written). |
+
+### Cgroup delegation
+
+Automatic discovery uses only the current delegated cgroup. It never
+climbs to a parent or creates a directory directly in a systemd `*.slice`.
+When no leaf is writable, `--cgroup auto` reports the fallback to
+subreaper-only supervision. `--cgroup require` exits 2 before launch.
+You can supply `--cgroup-root <DIR>` or request delegation for this run.
+
+```sh
+systemd-run --user --scope -p Delegate=yes subreap --cgroup require --kill-orphans -- ./suite.sh
+```
+
+Peak metrics may be unavailable when the leaf has no enabled controllers.
+If a directory remains after cleanup, for example because an orphan is
+still running without `--kill-orphans`, the human and HTML reports show
+`leftover_cgroup_path`. JSON stores it in `cgroup.leftover_cgroup_path`
+and evidence in `details.leftover_cgroup_path`. After the group is empty,
+remove the reported directory with `rmdir`.
 
 ### Exit codes
 
@@ -204,7 +248,7 @@ run-wrapper = "subreap"
 | command's own code | The command failed. Leaks are still reported. If a signal ended it, `128 + signal`. |
 | `64` | The command exited 0, but left a live or zombie descendant (a live one, with `--ignore-zombies`). |
 | `65` | `--timeout-ms` expired. Deadlock autopsy and bounded tree cleanup ran; check `survivors` in the report to see whether any unkillable or restricted processes remained. |
-| `2` | Bad command line, command could not start, `--cgroup require` without delegation, unwritable `--report`/`--evidence` path, or setup failure (`/proc` or subreaper unavailable). |
+| `2` | Bad command line, command could not start, `--cgroup require` without delegation, unwritable output path, or setup failure (`/proc` or subreaper unavailable). |
 
 The command's own exit code wins, so a command that itself exits 2, 64, or 65
 looks like subreap's. Use `--report <FILE>` or `--json` (`command_exit`,
@@ -214,7 +258,7 @@ looks like subreap's. Use `--report <FILE>` or `--json` (`command_exit`,
 
 - `--json` writes one backward-compatible JSON line at the end of stderr
   (starting with `{"command_exit":` and ending with `"leaks":[...]}`), now
-  enriched with `attributed_test`, `resources`, optional `cgroup`, and optional
+  enriched with `attributed_test`, `metadata_complete`, `resources`, optional `cgroup`, and optional
   `deadlock_autopsy`:
 
 ```json
@@ -222,10 +266,10 @@ looks like subreap's. Use `--report <FILE>` or `--json` (`command_exit`,
  "leaked_live":1,"leaked_zombies":0,"ignored_zombies":0,"reaped":1,"killed":1,"survivors":0,
  "settled":0,"elapsed_ms":74,"pipe_capacity":null,"exit_code":64,
  "leaks":[{"pid":3362025,"ppid":3361917,"state":"live","comm":"worker",
-           "attributed_test":"net::leaks_helper",
+           "attributed_test":"net::leaks_helper","metadata_complete":true,
            "resources":{"stdio_closed":true,"rss_kib":9400,
                         "listening_ports":["127.0.0.1:57937"],
-                        "open_sockets":1,"open_locks":1,"flock_locks":1,
+                        "open_fds":2,"open_sockets":1,"open_locks":1,"flock_locks":1,
                         "deleted_files":0,"gpu_devices":0,"regular_files":1,
                         "inspection_complete":true},
            "terminated":true,"wait_status":"signaled 15"}]}
@@ -234,22 +278,37 @@ looks like subreap's. Use `--report <FILE>` or `--json` (`command_exit`,
 - `--report <FILE>` writes clean versioned JSON (`"schema_version": 2`) with
   `timeline`, `timeout_ms`, `cgroup`, `deadlock_autopsy`, and `leaks`, cleanly
   separated from wrapped command stderr.
-- `--evidence <FILE>` writes a `thulite-evidence-v1` envelope with:
-  - `outcome`: `"clean"`, `"leak"`, `"timeout"`, or `"command_failed"`
-  - `complete`: `true` only when every live survivor's resource inspection
-    completed and any requested bounded cleanup left `0` observed survivors
-  - `claims`: machine-readable list of directly observed facts
-  - `non_claims`: explicit machine-readable list of coverage boundaries
-  - `report`: the embedded `schema_version: 2` report
+- `--evidence <FILE>` writes a single unsigned `thulite-evidence-v1`
+  object. Its 11 keys are `schema`, `tool`, `tool_version`, `command`,
+  `outcome`, `complete`, `exit_code`, `subjects`, `claims`, `non_claims`
+  and `details`. The command is `run`. Claims and limits are string arrays.
+
+`outcome` is `pass` for a completed clean check, `fail` for a leak or
+failed command, and `unknown` for timeout, exit 2 or an inconclusive clean
+check. A known failure can still carry `complete: false`. Check both
+fields. Truncated or unreadable survivor metadata, partial resource
+inspection, fallback from requested containment, unsuccessful directory
+removal and survivors after requested cleanup all mark evidence incomplete.
+
+`subjects` binds the original command as NUL-terminated argument bytes,
+the compact JSON bytes of `details.policy`, and any written HTML and v2
+report bytes using SHA-256. The command digest does not cover executable
+contents or the environment. `details` contains observed counts, leaks,
+cgroup status and timeout diagnostics. Serialization is deterministic for
+the same observations and artifacts. Process IDs, resource values and file
+digests can differ across runs. Timing and the full timeline stay in the
+companion reports.
 
 ## What it does not do (explicit non-claims)
 
-- **Test attribution is an untrusted hint.** Reading allowlisted keys
-  (`NEXTEST_TEST_NAME`, `PYTEST_CURRENT_TEST`, `GO_TEST_NAME`,
-  `CARGO_TEST_NAME`, `JEST_CURRENT_TEST`) from `/proc/<pid>/environ` works
-  across `setsid`/double-fork with closed stdio, and never reads or stores
-  arbitrary environment secrets. However, a descendant can scrub or forge its
-  own environment, and zombies have no readable `/proc/<pid>/environ`.
+- **Test attribution is advisory only.** `attributed_test` comes from the
+  surviving process's own `/proc/<pid>/environ`. A process can modify,
+  remove or forge its environment. Zombies have no readable environment.
+  A missing test name gives no information about who started the process.
+- **Process text is escaped.** Names, arguments and attributed tests use
+  `\xNN` for invalid UTF-8 bytes and `\\` for literal backslashes. JSON
+  adds its own string escaping. A terminal newline renders as `\n` and
+  literal backslash followed by `n` renders as `\\n`.
 - **Bounded cleanup cannot guarantee zero survivors.** Cleanup waits up to
   `--kill-wait-ms` after SIGTERM and a bounded settle window after SIGKILL /
   `cgroup.kill`. Unkillable (`D`-state) or permission-restricted descendants
@@ -280,7 +339,10 @@ src/cli.rs         command-line parser and help text
 src/supervise.rs   run, wait, audit, deadlock autopsy, kill, drain, timeline
 src/procfs.rs      /proc process table, allowlisted env attribution, resources, deadlock graph
 src/cgroup.rs      optional delegated cgroup v2 subtree, peaks, cgroup.kill
-src/report.rs      escaped human summary, v1 stderr JSON, v2 report JSON, thulite-evidence-v1
+src/report.rs      escaped human summary, v1 stderr JSON and v2 report JSON
+src/html.rs        interactive offline process tree and wait graph
+src/evidence.rs    thulite-evidence-v1 receipt and subjects
+src/sha256.rs      SHA-256 digests for evidence subjects
 src/json.rs        JSON string/array serialization with control & bidi escaping
 src/sys.rs         the only file with unsafe code (prctl, waitpid, kill, fcntl, sigaction, pidfd, pre_exec write)
 action.yml         zero-dependency composite GitHub Action

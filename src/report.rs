@@ -13,8 +13,6 @@ pub(crate) const EXIT_SETUP: u8 = 2;
 
 /// Schema version written by `--report <FILE>`.
 pub(crate) const REPORT_SCHEMA_VERSION: u32 = 2;
-/// Schema identifier written by `--evidence <FILE>`.
-pub(crate) const EVIDENCE_SCHEMA: &str = "thulite-evidence-v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum State {
@@ -31,28 +29,43 @@ impl State {
     }
 }
 
-/// Escapes untrusted `/proc`-derived strings for safe human/CI terminal output.
-///
-/// Escapes all C0/DEL/C1 control characters (including `\n`, `\r`, `\t`, ANSI
-/// `\x1b`, and 8-bit CSI `\x9b`), Unicode line/paragraph separators, and
-/// bidirectional override/isolate controls so a descendant cannot inject
-/// newlines, terminal escapes, or CI workflow commands (such as `::error::`).
+/// Reversible representation for /proc byte strings shared by every renderer.
+/// Reserve a single backslash for invalid bytes. Doubling literal backslashes
+/// here also keeps names embedded in summaries and timeline entries distinct.
+pub(crate) fn proc_text(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if c == '\\' {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        for byte in chunk.invalid() {
+            write!(out, "\\x{byte:02x}").ok();
+        }
+    }
+    out
+}
+
+/// Terminal rendering for plain text, including literal backslashes.
 pub(crate) fn escape_human(text: &str) -> String {
+    escape_controls(&proc_text(text.as_bytes()))
+}
+
+/// Terminal rendering for strings that already contain `proc_text` escapes.
+/// C1 scalars such as U+009B need a distinct spelling from raw byte 0x9b.
+pub(crate) fn escape_controls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() => {
-                let code = u32::from(c);
-                if code <= 0xff {
-                    write!(out, "\\x{code:02x}").ok();
-                } else {
-                    write!(out, "\\u{{{code:04x}}}").ok();
-                }
+            c if c.is_ascii_control() => {
+                write!(out, "\\x{:02x}", u32::from(c)).ok();
             }
-            c if json::is_bidi_or_line_sep(c) => {
+            c if c.is_control() || json::is_bidi_or_line_sep(c) => {
                 write!(out, "\\u{{{:04x}}}", u32::from(c)).ok();
             }
             c => out.push(c),
@@ -86,6 +99,7 @@ pub(crate) struct ResourceForensics {
     pub(crate) stdio_closed: bool,
     pub(crate) rss_kib: Option<u64>,
     pub(crate) listening_ports: Vec<String>,
+    pub(crate) open_fds: usize,
     pub(crate) open_sockets: usize,
     pub(crate) open_locks: usize,
     pub(crate) flock_locks: usize,
@@ -100,6 +114,7 @@ pub(crate) struct ResourceForensics {
 /// One live descendant snapshotted during timeout deadlock autopsy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BlockedProc {
+    pub(crate) starttime: u64,
     pub(crate) pid: u32,
     pub(crate) ppid: u32,
     pub(crate) comm: String,
@@ -149,6 +164,7 @@ pub(crate) struct CgroupReport {
     pub(crate) active: bool,
     pub(crate) path: Option<String>,
     pub(crate) reason: Option<String>,
+    pub(crate) leftover_cgroup_path: Option<String>,
     pub(crate) memory_peak_bytes: Option<u64>,
     pub(crate) pids_peak: Option<u64>,
     pub(crate) populated: Option<bool>,
@@ -167,6 +183,7 @@ pub(crate) struct Leak {
     pub(crate) state: State,
     pub(crate) comm: String,
     pub(crate) cmdline: String,
+    pub(crate) metadata_complete: bool,
     /// Allowlisted test-runner attribution from `/proc/<pid>/environ` (live
     /// survivors only; untrusted because a process may scrub or forge its env).
     pub(crate) attributed_test: Option<String>,
@@ -194,6 +211,8 @@ pub(crate) struct RenderOptions {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Report {
+    pub(crate) command_pid: u32,
+    pub(crate) live_after: std::collections::BTreeSet<(u32, u64)>,
     pub(crate) command_exit: Option<i32>,
     pub(crate) command_signal: Option<i32>,
     pub(crate) timed_out: bool,
@@ -245,18 +264,6 @@ impl Report {
         }
     }
 
-    /// Machine-readable verdict label for evidence envelopes.
-    pub(crate) fn outcome_word(&self) -> &'static str {
-        if self.timed_out {
-            return "timeout";
-        }
-        match self.exit_code() {
-            0 => "clean",
-            EXIT_LEAK => "leak",
-            _ => "command_failed",
-        }
-    }
-
     /// True when every inspected live descendant completed inspection and any
     /// requested bounded cleanup left zero observed survivors.
     pub(crate) fn is_complete(&self) -> bool {
@@ -264,13 +271,16 @@ impl Report {
             .leaks
             .iter()
             .filter(|l| l.state == State::Live)
-            .all(|l| l.resources.as_ref().is_none_or(|r| r.inspection_complete));
+            .all(|l| {
+                l.metadata_complete && l.resources.as_ref().is_none_or(|r| r.inspection_complete)
+            });
         let cleanup_ok = !self.cleanup_requested || self.survivors == 0;
-        let cgroup_ok = self
-            .cgroup
-            .as_ref()
-            .is_none_or(|c| !c.active || !self.cleanup_requested || c.populated != Some(true));
-        all_inspected && cleanup_ok && cgroup_ok
+        let cgroup_ok = self.cgroup.as_ref().is_none_or(|c| {
+            c.active
+                && c.leftover_cgroup_path.is_none()
+                && (!self.cleanup_requested || c.populated == Some(false))
+        });
+        !self.timed_out && all_inspected && cleanup_ok && cgroup_ok
     }
 
     /// Backward-compatible one-line JSON report for `--json` on stderr.
@@ -324,133 +334,31 @@ impl Report {
         o
     }
 
-    /// `thulite-evidence-v1` envelope written by `--evidence <FILE>`.
-    pub(crate) fn evidence_v1_json(&self, show_args: bool, show_resources: bool) -> String {
-        let mut o = String::from("{");
-        o.push_str("\"schema\":");
-        json::push_string(&mut o, EVIDENCE_SCHEMA);
-        o.push_str(",\"tool\":\"subreap\",\"tool_version\":");
-        json::push_string(&mut o, env!("CARGO_PKG_VERSION"));
-        o.push_str(",\"outcome\":");
-        json::push_string(&mut o, self.outcome_word());
-        write!(
+    /// Evidence binds observations. Elapsed time, timeline offsets and
+    /// removed temporary directory names belong only in the full report.
+    pub(crate) fn push_observations(&self, o: &mut String, show_args: bool, show_resources: bool) {
+        o.push(',');
+        self.push_counts(o);
+        o.push_str(r#""leftover_cgroup_path":"#);
+        json::push_opt_string(
             o,
-            ",\"exit_code\":{},\"complete\":{},\"claims\":",
-            self.exit_code(),
-            self.is_complete()
-        )
-        .ok();
-        self.push_evidence_claims(&mut o);
-        o.push_str(",\"non_claims\":");
-        self.push_evidence_non_claims(&mut o);
-        o.push_str(",\"report\":");
-        o.push_str(&self.report_v2_json(show_args, show_resources));
-        o.push('}');
-        o
-    }
-
-    fn push_evidence_claims(&self, o: &mut String) {
-        o.push('[');
-        let mut first = true;
-        let mut push_claim = |out: &mut String, id: &str, statement: &str, observed: bool| {
-            if !first {
-                out.push(',');
-            }
-            first = false;
-            out.push_str("{\"id\":");
-            json::push_string(out, id);
-            out.push_str(",\"statement\":");
-            json::push_string(out, statement);
-            write!(out, ",\"observed\":{observed}}}").ok();
-        };
-        push_claim(
-            o,
-            "subreaper_active",
-            "PR_SET_CHILD_SUBREAPER was enabled and verified via PR_GET_CHILD_SUBREAPER before spawning the command",
-            true,
+            self.cgroup
+                .as_ref()
+                .and_then(|c| c.leftover_cgroup_path.as_deref()),
         );
-        push_claim(
-            o,
-            "descendant_audit",
-            "Scanned /proc descendant tree and reaped adopted zombies",
-            !self.timed_out,
-        );
-        if self.cleanup_requested {
-            push_claim(
-                o,
-                "bounded_cleanup_zero_survivors",
-                "Zero live descendants were observed after bounded cleanup",
-                self.survivors == 0,
-            );
+        if let Some(cg) = &self.cgroup {
+            write!(o, r#","cgroup_active":{},"cgroup_reason":"#, cg.active).ok();
+            json::push_opt_string(o, cg.reason.as_deref());
         }
         if let Some(autopsy) = &self.deadlock_autopsy {
-            push_claim(
-                o,
-                "deadlock_autopsy_performed",
-                "Snapshotted /proc syscall, wchan, stat, and pipe descriptors before timeout cleanup",
-                true,
-            );
-            if autopsy.detected {
-                push_claim(o, "deadlock_or_pipe_stall_detected", &autopsy.summary, true);
-            }
+            o.push_str(r#","deadlock_autopsy":"#);
+            push_autopsy_json(o, autopsy);
         }
-        if let Some(cg) = &self.cgroup
-            && cg.active
-        {
-            push_claim(
-                o,
-                "cgroup_v2_containment",
-                "Child was placed into an ephemeral delegated cgroup v2 subtree before exec",
-                true,
-            );
-        }
-        o.push(']');
+        o.push_str(r#","leaks":"#);
+        push_leaks_json(o, &self.leaks, show_args, show_resources);
     }
 
-    fn push_evidence_non_claims(&self, o: &mut String) {
-        let mut non_claims: Vec<(&str, &str)> = vec![
-            (
-                "env_attribution_untrusted",
-                "Test attribution reads only allowlisted keys from /proc/<pid>/environ; a descendant can scrub or forge its environment, and zombies have no readable environ",
-            ),
-            (
-                "no_sandbox",
-                "subreap does not sandbox the command or restrict filesystem, network, or privilege access",
-            ),
-            (
-                "proc_tree_scope",
-                "Process-table scanning covers descendants in the same PID namespace below subreap; processes in another PID namespace or adopted by a nested subreaper are outside /proc tree scope",
-            ),
-            (
-                "timeline_observed_only",
-                "Timeline records monotonic supervisor-observed transitions, not exhaustive kernel fork/exec tracing",
-            ),
-            (
-                "bounded_cleanup_limits",
-                "Cleanup is bounded in time; unkillable (D-state) or permission-restricted descendants may persist as reported survivors",
-            ),
-        ];
-        if !self.cgroup.as_ref().is_some_and(|c| c.active) {
-            non_claims.push((
-                "no_cgroup_confinement",
-                "No delegated cgroup v2 subtree confined the command in this run",
-            ));
-        }
-        o.push('[');
-        for (i, (id, stmt)) in non_claims.iter().enumerate() {
-            if i > 0 {
-                o.push(',');
-            }
-            o.push_str("{\"id\":");
-            json::push_string(o, id);
-            o.push_str(",\"statement\":");
-            json::push_string(o, stmt);
-            o.push('}');
-        }
-        o.push(']');
-    }
-
-    fn push_core_fields(&self, o: &mut String) {
+    fn push_counts(&self, o: &mut String) {
         write!(o, "\"command_exit\":{},", opt(self.command_exit)).ok();
         write!(o, "\"command_signal\":{},", opt(self.command_signal)).ok();
         write!(o, "\"timed_out\":{},", self.timed_out).ok();
@@ -461,6 +369,10 @@ impl Report {
         write!(o, "\"killed\":{},", self.killed).ok();
         write!(o, "\"survivors\":{},", self.survivors).ok();
         write!(o, "\"settled\":{},", self.settled).ok();
+    }
+
+    fn push_core_fields(&self, o: &mut String) {
+        self.push_counts(o);
         write!(o, "\"elapsed_ms\":{},", self.elapsed_ms).ok();
         write!(o, "\"pipe_capacity\":{},", opt(self.pipe_capacity)).ok();
         write!(o, "\"exit_code\":{},", self.exit_code()).ok();
@@ -468,8 +380,8 @@ impl Report {
 
     /// The summary for a person, one line per fact, each starting `subreap:`.
     ///
-    /// Every `/proc`-derived string (`comm`, `cmdline`, `attributed_test`,
-    /// `wchan`, and opt-in resource paths) is escaped with [`escape_human`].
+    /// Each `/proc`-derived string (`comm`, `cmdline`, `attributed_test`,
+    /// `wchan`, and opt-in resource paths) has controls escaped.
     pub(crate) fn human(&self, opts: RenderOptions) -> String {
         let mut o = String::new();
         if self.timed_out {
@@ -542,7 +454,7 @@ impl Report {
 }
 
 fn write_human_leak(o: &mut String, l: &Leak, opts: RenderOptions) {
-    let safe_comm = escape_human(&l.comm);
+    let safe_comm = escape_controls(&l.comm);
     let mut fate = String::new();
     if let Some(s) = &l.wait_status {
         write!(fate, " [reaped: {}]", escape_human(s)).ok();
@@ -550,14 +462,14 @@ fn write_human_leak(o: &mut String, l: &Leak, opts: RenderOptions) {
         fate.push_str(" [signalled]");
     }
     let test_tag = match &l.attributed_test {
-        Some(test) => format!(" [leaked by {}]", escape_human(test)),
+        Some(test) => format!(" [advisory test {}]", escape_controls(test)),
         None => String::new(),
     };
     let args = if opts.show_args {
         let words = if l.cmdline.is_empty() {
             format!("[{safe_comm}]")
         } else {
-            escape_human(&l.cmdline)
+            escape_controls(&l.cmdline)
         };
         format!(" cmdline {words}")
     } else {
@@ -566,7 +478,7 @@ fn write_human_leak(o: &mut String, l: &Leak, opts: RenderOptions) {
     let res_tag = if opts.resources {
         l.resources
             .as_ref()
-            .and_then(format_resource_summary)
+            .map(format_resource_summary)
             .map_or_else(String::new, |s| format!(" ({s})"))
     } else {
         String::new()
@@ -612,7 +524,7 @@ fn join_escaped(items: &[String]) -> String {
         .join(", ")
 }
 
-fn format_resource_summary(r: &ResourceForensics) -> Option<String> {
+pub(crate) fn format_resource_summary(r: &ResourceForensics) -> String {
     let mut parts = Vec::new();
     if r.stdio_closed {
         parts.push(String::from("closed stdio"));
@@ -659,14 +571,11 @@ fn format_resource_summary(r: &ResourceForensics) -> Option<String> {
             plural(r.deleted_files)
         ));
     }
+    parts.push(format!("{} open FDs", r.open_fds));
     if !r.inspection_complete {
         parts.push(String::from("partial inspection"));
     }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join(", "))
-    }
+    parts.join(", ")
 }
 
 fn plural(n: usize) -> &'static str {
@@ -678,7 +587,7 @@ fn plural(n: usize) -> &'static str {
     clippy::integer_division,
     reason = "converting KiB to decimal tenths of MiB for human display"
 )]
-fn format_rss_kib(kib: u64) -> String {
+pub(crate) fn format_rss_kib(kib: u64) -> String {
     if kib < 1024 {
         return format!("{kib} KiB RSS");
     }
@@ -710,7 +619,7 @@ fn write_human_autopsy(o: &mut String, a: &DeadlockAutopsy) {
             o,
             "subreap: DEADLOCK AUTOPSY ({}): {}",
             escape_human(&a.kind),
-            escape_human(&a.summary)
+            escape_controls(&a.summary)
         )
         .ok();
     } else if !a.processes.is_empty() {
@@ -751,7 +660,7 @@ fn write_human_autopsy(o: &mut String, a: &DeadlockAutopsy) {
             "subreap:   blocked pid {} ppid {} comm {} state {} syscall {} wchan {wchan}{pipe_str}{held_str}",
             p.pid,
             p.ppid,
-            escape_human(&p.comm),
+            escape_controls(&p.comm),
             p.state,
             escape_human(&sc),
         )
@@ -760,6 +669,9 @@ fn write_human_autopsy(o: &mut String, a: &DeadlockAutopsy) {
 }
 
 fn write_human_cgroup(o: &mut String, cg: &CgroupReport) {
+    if let Some(path) = &cg.leftover_cgroup_path {
+        writeln!(o, "subreap: leftover_cgroup_path={}", escape_human(path)).ok();
+    }
     if !cg.active {
         if let Some(reason) = &cg.reason {
             writeln!(
@@ -807,7 +719,7 @@ fn write_human_timeline(o: &mut String, events: &[TimelineEvent]) {
             o,
             "subreap:   +{:>5} ms  {}",
             ev.offset_ms,
-            escape_human(&ev.detail)
+            escape_controls(&ev.detail)
         )
         .ok();
     }
@@ -834,6 +746,7 @@ fn push_leaks_json(o: &mut String, leaks: &[Leak], show_args: bool, show_resourc
         }
         o.push_str(",\"attributed_test\":");
         json::push_opt_string(o, l.attributed_test.as_deref());
+        write!(o, ",\"metadata_complete\":{}", l.metadata_complete).ok();
         if let Some(res) = &l.resources {
             o.push_str(",\"resources\":");
             push_resources_json(o, res, show_resources);
@@ -856,7 +769,8 @@ fn push_resources_json(o: &mut String, r: &ResourceForensics, show_resources: bo
     json::push_string_array(o, &r.listening_ports);
     write!(
         o,
-        ",\"open_sockets\":{},\"open_locks\":{},\"flock_locks\":{},\"deleted_files\":{},\"gpu_devices\":{},\"regular_files\":{},\"inspection_complete\":{}",
+        ",\"open_fds\":{},\"open_sockets\":{},\"open_locks\":{},\"flock_locks\":{},\"deleted_files\":{},\"gpu_devices\":{},\"regular_files\":{},\"inspection_complete\":{}",
+        r.open_fds,
         r.open_sockets,
         r.open_locks,
         r.flock_locks,
@@ -936,6 +850,8 @@ fn push_cgroup_json(o: &mut String, cg: &CgroupReport) {
     json::push_opt_string(o, cg.path.as_deref());
     o.push_str(",\"reason\":");
     json::push_opt_string(o, cg.reason.as_deref());
+    o.push_str(",\"leftover_cgroup_path\":");
+    json::push_opt_string(o, cg.leftover_cgroup_path.as_deref());
     write!(
         o,
         ",\"memory_peak_bytes\":{},\"pids_peak\":{},\"populated\":{},\"killed_via_cgroup\":{}}}",
@@ -979,6 +895,7 @@ mod tests {
             comm: "sleep".into(),
             cmdline: "sleep \"30\"".into(),
             attributed_test: None,
+            metadata_complete: true,
             resources: None,
             terminated: false,
             wait_status: None,
@@ -1076,6 +993,33 @@ mod tests {
     }
 
     #[test]
+    fn proc_bytes_and_literal_escape_sequences_are_distinct() {
+        let pairs: &[(&[u8], &str)] = &[
+            (b"\\", r"\\"),
+            (b"\n", r"\n"),
+            (br"\n", r"\\n"),
+            (b"\r\t\x1b\x7f", r"\r\t\x1b\x7f"),
+            ("\u{009b}".as_bytes(), r"\u{009b}"),
+            (b"\x9b", r"\x9b"),
+            ("\u{202e}".as_bytes(), r"\u{202e}"),
+            (br"\u{202e}", r"\\u{202e}"),
+            (b"\xff", r"\xff"),
+            (br"\xff", r"\\xff"),
+            (b"a\xc3\x28\xfe", r"a\xc3(\xfe"),
+            ("�".as_bytes(), "�"),
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        for &(bytes, expected) in pairs {
+            let safe = escape_controls(&proc_text(bytes));
+            assert_eq!(safe, expected);
+            assert!(seen.insert(safe));
+            if let Ok(text) = str::from_utf8(bytes) {
+                assert_eq!(escape_human(text), expected);
+            }
+        }
+    }
+
+    #[test]
     fn human_output_escapes_control_chars_and_prevents_log_injection() {
         let mut l = leak(State::Live);
         l.comm = "bad\n::error::pwn\r\x1b[31m\u{009b}32m\u{202e}\u{2066}\u{2028}".into();
@@ -1085,6 +1029,7 @@ mod tests {
             stdio_closed: true,
             rss_kib: Some(14_541),
             listening_ports: vec!["127.0.0.1:51071".into()],
+            open_fds: 3,
             open_sockets: 1,
             open_locks: 1,
             flock_locks: 1,
@@ -1124,9 +1069,11 @@ mod tests {
             assert!(!line.contains('\x07'), "raw BEL leaked: {line:?}");
             assert!(!line.contains('\x7f'), "raw DEL leaked: {line:?}");
         }
-        assert!(h.contains("\\n::error::pwn\\r\\x1b[31m\\x9b32m\\u{202e}\\u{2066}\\u{2028}"));
-        assert!(h.contains("[leaked by suite::t\\n::error::fake]"));
-        assert!(h.contains("(closed stdio, 14.2 MiB RSS, listening 127.0.0.1:51071, 1 flock)"));
+        assert!(h.contains("\\n::error::pwn\\r\\x1b[31m\\u{009b}32m\\u{202e}\\u{2066}\\u{2028}"));
+        assert!(h.contains("[advisory test suite::t\\n::error::fake]"));
+        assert!(h.contains(
+            "(closed stdio, 14.2 MiB RSS, listening 127.0.0.1:51071, 1 flock, 3 open FDs)"
+        ));
         assert!(h.contains("files=[/tmp/a\\n::error::file]"));
     }
 
@@ -1145,14 +1092,10 @@ mod tests {
         let h = r.human(render(false));
         assert!(h.contains("1 survivor(s) still running"), "{h}");
         assert!(!r.is_complete());
-        let ev = r.evidence_v1_json(false, false);
-        assert!(ev.contains("\"schema\":\"thulite-evidence-v1\""));
-        assert!(ev.contains("\"outcome\":\"timeout\""));
-        assert!(ev.contains("\"complete\":false"));
     }
 
     #[test]
-    fn report_v2_and_evidence_v1_include_schema_and_non_claims() {
+    fn report_v2_includes_schema_and_timeline() {
         let r = Report {
             command_exit: Some(0),
             elapsed_ms: 12,
@@ -1166,11 +1109,5 @@ mod tests {
         let v2 = r.report_v2_json(false, false);
         assert!(v2.starts_with("{\"schema_version\":2,"));
         assert!(v2.contains("\"timeline\":[{\"offset_ms\":0,"));
-        let ev = r.evidence_v1_json(false, false);
-        assert!(ev.contains("\"schema\":\"thulite-evidence-v1\""));
-        assert!(ev.contains("\"outcome\":\"clean\""));
-        assert!(ev.contains("\"complete\":true"));
-        assert!(ev.contains("\"env_attribution_untrusted\""));
-        assert!(ev.contains("\"timeline_observed_only\""));
     }
 }

@@ -28,26 +28,28 @@ OPTIONS
     --pipe-delay-ms <N>  as --tiny-pipe, but read nothing for the first N ms
                          (or until the command exits), so a command that
                          writes more than a page stalls and a deadlock shows
-    --resources          inspect held resource summaries on live survivors
-                         (closed stdio, RSS, listening ports, locks, GPU,
-                         deleted files; on by default)
-    --show-resources     also include raw open file, lock and device paths in
-                         reports. Off by default to avoid copying host paths
+    --resources          safe resource summaries for live survivors (default on)
+                         include RSS, FD counts, listening ports and locks
+    --no-resources       disable resource inspection and raw path reporting
+    --show-resources     enable inspection and opt into raw file, lock and
+                         device paths (hidden by default)
     --deadlock-autopsy   inspect blocked syscalls, wchan and pipe inodes right
                          before cleanup on --timeout-ms (automatic on timeout)
     --timeline           print monotonic (+  14 ms) supervisor-observed
                          lifecycle transitions (not exhaustive fork tracing)
     --cgroup <MODE>      delegated cgroup v2 containment: off (default), auto,
                          or require (exits 2 if delegation is unavailable)
+    --cgroup-root <DIR>  use this delegated cgroup v2 directory instead of the
+                         current leaf (implies require unless mode specified)
+    --html <FILE>        write an interactive offline SVG process tree and
+                         timeout wait graph to FILE
     --json               print the report as one JSON line, last on stderr
     --report <FILE>      write clean versioned JSON (schema_version: 2) to
                          FILE, independent of the wrapped command's stderr
     --evidence <FILE>    write a thulite-evidence-v1 JSON envelope (outcome,
                          complete, claims, non_claims) to FILE
     --show-args          include each leftover process's command-line
-                         arguments in the report. Off by default: the report
-                         names pid, state, parent and the short executable
-                         name (`comm`) only
+                         arguments in reports (hidden by default)
     --quiet              print nothing of subreap's own unless there is a
                          leak, a timeout or a failure
     -h, --help           print this help
@@ -63,7 +65,7 @@ EXIT CODES
     65   --timeout-ms expired (bounded tree cleanup attempted; report states
          observed survivors)
     2    bad command line, or subreap could not set itself up (including
-         --cgroup require without delegation, or unwritable --report/--evidence)
+         --cgroup require without delegation, or unwritable output file)
 
 Linux only (x86-64 and 64-bit Arm).";
 
@@ -105,6 +107,8 @@ pub(crate) struct Options {
     pub(crate) deadlock_autopsy: bool,
     pub(crate) timeline: bool,
     pub(crate) cgroup: CgroupMode,
+    pub(crate) cgroup_root: Option<PathBuf>,
+    pub(crate) html_path: Option<PathBuf>,
     pub(crate) json: bool,
     pub(crate) report_path: Option<PathBuf>,
     pub(crate) evidence_path: Option<PathBuf>,
@@ -128,6 +132,8 @@ impl Options {
             deadlock_autopsy: true,
             timeline: false,
             cgroup: CgroupMode::Off,
+            cgroup_root: None,
+            html_path: None,
             json: false,
             report_path: None,
             evidence_path: None,
@@ -149,6 +155,7 @@ pub(crate) enum Parsed {
 pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, String> {
     let mut opts = Options::new();
     let mut args = args.into_iter();
+    let mut explicit_mode = false;
     while let Some(arg) = args.next() {
         let Some(text) = arg.to_str() else {
             return Err(String::from(
@@ -176,6 +183,11 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, 
             "--ignore-zombies" => flag(name, inline.as_deref(), &mut opts.ignore_zombies)?,
             "--tiny-pipe" => flag(name, inline.as_deref(), &mut opts.tiny_pipe)?,
             "--resources" => flag(name, inline.as_deref(), &mut opts.resources)?,
+            "--no-resources" => {
+                no_value(name, inline.as_deref())?;
+                opts.resources = false;
+                opts.show_resources = false;
+            }
             "--show-resources" => {
                 flag(name, inline.as_deref(), &mut opts.show_resources)?;
                 opts.resources = true;
@@ -199,6 +211,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, 
                 opts.timeout_ms = Some(ms);
             }
             "--cgroup" => {
+                explicit_mode = true;
                 let mode = string_value(name, inline, &mut args)?;
                 opts.cgroup = match mode.as_str() {
                     "off" => CgroupMode::Off,
@@ -211,6 +224,8 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, 
                     }
                 };
             }
+            "--cgroup-root" => opts.cgroup_root = Some(path_value(name, inline, &mut args)?),
+            "--html" => opts.html_path = Some(path_value(name, inline, &mut args)?),
             "--report" => opts.report_path = Some(path_value(name, inline, &mut args)?),
             "--evidence" => opts.evidence_path = Some(path_value(name, inline, &mut args)?),
             other if other.starts_with('-') => return Err(format!("unknown option `{other}`")),
@@ -219,6 +234,13 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, 
                     "unexpected argument `{text}`; put `--` before the command"
                 ));
             }
+        }
+    }
+    if opts.cgroup_root.is_some() {
+        if !explicit_mode {
+            opts.cgroup = CgroupMode::Require;
+        } else if opts.cgroup == CgroupMode::Off {
+            return Err("--cgroup-root conflicts with --cgroup off".into());
         }
     }
     if opts.command.is_empty() {
@@ -382,6 +404,7 @@ mod tests {
             "--ignore-zombies=no",
             "--timeline=1",
             "--resources=1",
+            "--no-resources=1",
             "--show-resources=1",
             "--deadlock-autopsy=1",
         ] {
@@ -443,6 +466,33 @@ mod tests {
             CgroupMode::Auto
         );
         assert_eq!(run(&["--cgroup", "off", "--", "x"]).cgroup, CgroupMode::Off);
+    }
+
+    #[test]
+    fn resource_switches_and_output_paths() {
+        let opts = run(&["--show-resources", "--no-resources", "--", "x"]);
+        assert!(!opts.resources && !opts.show_resources);
+        let opts = run(&["--no-resources", "--resources", "--", "x"]);
+        assert!(opts.resources && !opts.show_resources);
+        let opts = run(&[
+            "--no-resources",
+            "--show-resources",
+            "--html=a.html",
+            "--cgroup-root",
+            "cg",
+            "--",
+            "x",
+        ]);
+        assert!(opts.resources && opts.show_resources);
+        assert_eq!(opts.cgroup, CgroupMode::Require);
+        assert_eq!(opts.html_path, Some("a.html".into()));
+        assert_eq!(
+            run(&["--cgroup-root=cg", "--cgroup=auto", "--", "x"]).cgroup,
+            CgroupMode::Auto
+        );
+        assert!(parse_strs(&["--cgroup-root=cg", "--cgroup=off", "--", "x"]).is_err());
+        assert!(parse_strs(&["--html=", "--", "x"]).is_err());
+        assert!(parse_strs(&["--cgroup-root=", "--", "x"]).is_err());
     }
 
     #[test]

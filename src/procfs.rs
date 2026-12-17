@@ -2,8 +2,11 @@
 //! who is a zombie, whose descendant each process is, allowlisted test-runner
 //! attribution, held resources, and timeout deadlock state.
 
-use crate::report::{BlockedProc, DeadlockAutopsy, ResourceDetails, ResourceForensics, WaitEdge};
+use crate::report::{
+    BlockedProc, DeadlockAutopsy, ResourceDetails, ResourceForensics, WaitEdge, proc_text,
+};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -32,7 +35,7 @@ const ANCESTRY_MAX: usize = 4096;
 /// and `starttime` (field 22), exclusive.
 const FIELDS_BETWEEN_PPID_AND_START: usize = 17;
 
-/// Explicit allowlist of environment keys consulted for guilty-test
+/// Explicit allowlist of environment keys consulted for advisory test
 /// attribution, in priority order. No other environment variable is ever
 /// extracted or stored.
 pub(crate) const ATTRIBUTION_ENV_KEYS: [&str; 5] = [
@@ -72,15 +75,19 @@ impl Proc {
 /// Parses `/proc/<pid>/stat`: `pid (comm) S ppid ... starttime ...`. The name
 /// may hold spaces and parentheses, so the split is at the last `)`; no field
 /// after it can hold one.
-pub(crate) fn parse_stat(text: &str) -> Option<Proc> {
-    let open = text.find('(')?;
-    let close = text.rfind(')')?;
-    if close <= open {
-        return None;
-    }
-    let id = text.get(..open)?.trim().parse().ok()?;
-    let comm = text.get(open.saturating_add(1)..close)?.to_owned();
-    let mut rest = text.get(close.saturating_add(1)..)?.split_whitespace();
+pub(crate) fn parse_stat(raw: impl AsRef<[u8]>) -> Option<Proc> {
+    let bytes = raw.as_ref();
+    let open = bytes.iter().position(|&c| c == b'(')?;
+    let close = bytes.iter().rposition(|&c| c == b')')?;
+    let id = str::from_utf8(bytes.get(..open)?)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let comm = proc_text(bytes.get(open.saturating_add(1)..close)?);
+    let mut rest = str::from_utf8(bytes.get(close.saturating_add(1)..)?)
+        .ok()?
+        .split_whitespace();
     let state = rest.next()?.chars().next()?;
     let parent = rest.next()?.parse().ok()?;
     let start = rest.nth(FIELDS_BETWEEN_PPID_AND_START)?.parse().ok()?;
@@ -96,7 +103,7 @@ pub(crate) fn parse_stat(text: &str) -> Option<Proc> {
 /// Reads one process again, now. `None` if it has gone or cannot be read.
 pub(crate) fn read_proc(pid: u32) -> Option<Proc> {
     let text = fs::read(format!("/proc/{pid}/stat")).ok()?;
-    let found = parse_stat(&String::from_utf8_lossy(&text))?;
+    let found = parse_stat(text)?;
     (found.pid == pid).then_some(found)
 }
 
@@ -134,7 +141,7 @@ pub(crate) fn snapshot() -> io::Result<Vec<Proc>> {
         let Ok(text) = fs::read(entry.path().join("stat")) else {
             continue;
         };
-        if let Some(proc_entry) = parse_stat(&String::from_utf8_lossy(&text)) {
+        if let Some(proc_entry) = parse_stat(text) {
             all.push(proc_entry);
         }
     }
@@ -169,66 +176,64 @@ fn read_bounded(path: impl AsRef<Path>, limit: u64) -> Option<Vec<u8>> {
     Some(raw)
 }
 
-/// The command line of `pid`, words joined by spaces; empty for a zombie or a
-/// process that is already gone.
-pub(crate) fn cmdline(pid: u32) -> String {
-    let Some(raw) = read_bounded(format!("/proc/{pid}/cmdline"), CMDLINE_MAX as u64) else {
+/// Read one extra byte to distinguish an exact fit from a partial snapshot.
+fn inspected(path: impl AsRef<Path>, limit: u64, complete: &mut bool) -> Option<Vec<u8>> {
+    let Some(mut raw) = read_bounded(path, limit.saturating_add(1)) else {
+        *complete = false;
+        return None;
+    };
+    if raw.len() as u64 > limit {
+        *complete = false;
+        raw.pop();
+    }
+    Some(raw)
+}
+
+/// The command line of `pid`, words joined by spaces.
+pub(crate) fn cmdline(pid: u32, complete: &mut bool) -> String {
+    let Some(raw) = inspected(format!("/proc/{pid}/cmdline"), CMDLINE_MAX as u64, complete) else {
         return String::new();
     };
-    let text = String::from_utf8_lossy(&raw).replace('\0', " ");
-    text.trim_end().to_owned()
+    proc_text(raw.strip_suffix(&[0]).unwrap_or(&raw)).replace('\0', " ")
 }
 
-/// Reads ONLY allowlisted test-runner environment keys from
-/// `/proc/<pid>/environ` (bounded read, safe `None` on `EACCES`/`ENOENT`).
-///
-/// Never extracts or stores arbitrary environment variables.
-pub(crate) fn read_attributed_test(pid: u32) -> Option<String> {
-    let raw = read_bounded(format!("/proc/{pid}/environ"), ENVIRON_MAX)?;
-    parse_attributed_test(&raw)
+/// Retain only the highest-priority allowlisted value. An absent key is
+/// normal. An unreadable or truncated sample means incomplete evidence.
+pub(crate) fn read_attributed_test(pid: u32, complete: &mut bool) -> Option<String> {
+    let raw = inspected(format!("/proc/{pid}/environ"), ENVIRON_MAX, complete)?;
+    parse_attributed_test(&raw, complete)
 }
 
-/// Extracts the highest-priority allowlisted test name from raw NUL-separated
-/// `/proc/<pid>/environ` bytes, ignoring every other variable.
-pub(crate) fn parse_attributed_test(raw: &[u8]) -> Option<String> {
-    let mut best: Option<(usize, String)> = None;
+fn parse_attributed_test(raw: &[u8], complete: &mut bool) -> Option<String> {
+    let mut best: Option<(usize, &[u8])> = None;
     for entry in raw.split(|&b| b == 0) {
         let Some(eq) = entry.iter().position(|&b| b == b'=') else {
             continue;
         };
-        let key_bytes = entry.get(..eq)?;
-        let Ok(key) = std::str::from_utf8(key_bytes) else {
+        let key = entry.get(..eq)?;
+        let Some(priority) = ATTRIBUTION_ENV_KEYS
+            .iter()
+            .position(|k| k.as_bytes() == key)
+        else {
             continue;
         };
-        let Some(priority) = ATTRIBUTION_ENV_KEYS.iter().position(|&k| k == key) else {
-            continue;
-        };
-        if best.as_ref().is_some_and(|(p, _)| *p <= priority) {
+        if best.is_some_and(|(p, _)| p <= priority) {
             continue;
         }
-        let val_bytes = entry.get(eq.saturating_add(1)..)?;
-        let trimmed = String::from_utf8_lossy(val_bytes);
-        let trimmed = trimmed.trim();
-        if trimmed.is_empty() {
+        let value = entry.get(eq.saturating_add(1)..)?;
+        if value.trim_ascii().is_empty() {
             continue;
         }
-        best = Some((priority, truncate_utf8(trimmed, ATTRIBUTION_VALUE_MAX)));
+        best = Some((priority, value));
         if priority == 0 {
             break;
         }
     }
-    best.map(|(_, v)| v)
-}
-
-fn truncate_utf8(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_owned();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end = end.saturating_sub(1);
-    }
-    s.get(..end).unwrap_or("").to_owned()
+    let (_, value) = best?;
+    *complete &= value.len() <= ATTRIBUTION_VALUE_MAX;
+    Some(proc_text(
+        value.get(..ATTRIBUTION_VALUE_MAX).unwrap_or(value),
+    ))
 }
 
 // ---- held resource forensics ----
@@ -298,10 +303,12 @@ pub(crate) fn inspect_resources(
     };
     let mut details = include_details.then(ResourceDetails::default);
 
-    if let Some(raw_status) = read_bounded(format!("/proc/{pid}/status"), SMALL_PROC_MAX) {
+    if let Some(raw_status) = inspected(
+        format!("/proc/{pid}/status"),
+        SMALL_PROC_MAX,
+        &mut out.inspection_complete,
+    ) {
         out.rss_kib = parse_vm_rss_kib(&String::from_utf8_lossy(&raw_status));
-    } else {
-        out.inspection_complete = false;
     }
 
     let mut socket_inodes = BTreeSet::new();
@@ -311,9 +318,8 @@ pub(crate) fn inspect_resources(
 
     if let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) {
         fd_dir_ok = true;
-        let mut scanned = 0usize;
         for entry in entries {
-            if scanned >= MAX_FDS_PER_PROC {
+            if out.open_fds >= MAX_FDS_PER_PROC {
                 out.inspection_complete = false;
                 break;
             }
@@ -321,7 +327,7 @@ pub(crate) fn inspect_resources(
                 out.inspection_complete = false;
                 continue;
             };
-            scanned = scanned.saturating_add(1);
+            out.open_fds = out.open_fds.saturating_add(1);
             let fd_name = entry.file_name();
             let fd_num = fd_name.to_str().and_then(|s| s.parse::<u32>().ok());
             let Ok(link) = fs::read_link(entry.path()) else {
@@ -347,15 +353,11 @@ pub(crate) fn inspect_resources(
     out.stdio_closed = fd_dir_ok && !has_open_stdio;
 
     if !socket_inodes.is_empty() {
-        let mut ports = BTreeSet::new();
-        scan_net_table(pid, "tcp", false, true, &socket_inodes, &mut ports);
-        scan_net_table(pid, "tcp6", true, true, &socket_inodes, &mut ports);
-        scan_net_table(pid, "udp", false, false, &socket_inodes, &mut ports);
-        scan_net_table(pid, "udp6", true, false, &socket_inodes, &mut ports);
-        out.listening_ports = ports.into_iter().collect();
+        out.listening_ports = listening_ports(pid, &socket_inodes, &mut out.inspection_complete);
     }
 
-    if let Some(raw_locks) = read_bounded("/proc/locks", TABLE_PROC_MAX) {
+    if let Some(raw_locks) = inspected("/proc/locks", TABLE_PROC_MAX, &mut out.inspection_complete)
+    {
         let locks_text = String::from_utf8_lossy(&raw_locks);
         let (total, flocks, lock_details) =
             parse_proc_locks(&locks_text, pid, &file_dev_inos, include_details);
@@ -364,19 +366,18 @@ pub(crate) fn inspect_resources(
         if let Some(d) = details.as_mut() {
             d.locks = lock_details;
         }
-    } else {
-        out.inspection_complete = false;
     }
 
     if let Some(d) = details.as_mut() {
-        d.regular_files.sort();
-        d.regular_files.dedup();
-        d.deleted_files.sort();
-        d.deleted_files.dedup();
-        d.gpu_devices.sort();
-        d.gpu_devices.dedup();
-        d.locks.sort();
-        d.locks.dedup();
+        for items in [
+            &mut d.regular_files,
+            &mut d.deleted_files,
+            &mut d.gpu_devices,
+            &mut d.locks,
+        ] {
+            items.sort();
+            items.dedup();
+        }
     }
     out.details = details;
 
@@ -388,6 +389,27 @@ pub(crate) fn inspect_resources(
         };
     }
     out
+}
+
+fn listening_ports(pid: u32, socket_inodes: &BTreeSet<u64>, complete: &mut bool) -> Vec<String> {
+    let mut ports = BTreeSet::new();
+    for (table, ipv6, tcp) in [
+        ("tcp", false, true),
+        ("tcp6", true, true),
+        ("udp", false, false),
+        ("udp6", true, false),
+    ] {
+        let path = format!("/proc/{pid}/net/{table}");
+        if let Some(raw) = inspected(path, TABLE_PROC_MAX, complete) {
+            ports.extend(parse_proc_net_listening(
+                &String::from_utf8_lossy(&raw),
+                ipv6,
+                tcp,
+                socket_inodes,
+            ));
+        }
+    }
+    ports.into_iter().collect()
 }
 
 fn classify_fd(
@@ -438,23 +460,6 @@ fn record_dev_ino(fd_path: &Path, target: &str, map: &mut BTreeMap<(u64, u64, u6
     if let Ok(meta) = fs::metadata(fd_path) {
         let (maj, min) = split_dev(meta.dev());
         map.insert((maj, min, meta.ino()), target.to_owned());
-    }
-}
-
-fn scan_net_table(
-    pid: u32,
-    table: &str,
-    ipv6: bool,
-    tcp: bool,
-    socket_inodes: &BTreeSet<u64>,
-    out: &mut BTreeSet<String>,
-) {
-    let Some(raw) = read_bounded(format!("/proc/{pid}/net/{table}"), TABLE_PROC_MAX) else {
-        return;
-    };
-    let text = String::from_utf8_lossy(&raw);
-    for endpoint in parse_proc_net_listening(&text, ipv6, tcp, socket_inodes) {
-        out.insert(endpoint);
     }
 }
 
@@ -830,6 +835,7 @@ pub(crate) fn snapshot_blocked_proc(p: &Proc) -> BlockedProc {
 
     let blocked_pipe_inode = resolve_blocked_pipe(syscall.as_ref(), &wchan, &pipe_fds);
     BlockedProc {
+        starttime: p.starttime,
         pid: p.pid,
         ppid: p.ppid,
         comm: p.comm.clone(),
@@ -908,6 +914,18 @@ pub(crate) fn analyze_deadlock(
         }
     }
 
+    // A shell can retain the same FD as a sleeping child. Keep every holder
+    // in the graph, listing non-waiting leaves first and waiters last.
+    let parents: BTreeSet<_> = procs.iter().map(|p| p.ppid).collect();
+    for holders in readers.values_mut().chain(writers.values_mut()) {
+        holders.sort_unstable_by_key(|pid| {
+            (
+                by_pid.get(pid).is_some_and(|p| is_wait_blocked(p)),
+                parents.contains(pid),
+                *pid,
+            )
+        });
+    }
     let edges = build_wait_edges(procs, &by_pid, &held_map, &readers, &writers);
     let mut pipes: BTreeSet<u64> = edges.iter().filter_map(|e| e.pipe_inode).collect();
     for p in procs {
@@ -955,49 +973,66 @@ pub(crate) fn analyze_deadlock(
         };
     }
 
-    if let Some(edge) = edges.iter().find(|e| {
-        matches!(
-            e.relation.as_str(),
-            "pipe_write_blocked" | "pipe_read_blocked"
-        )
-    }) && let Some(ino) = edge.pipe_inode
-        && let Some(from) = by_pid.get(&edge.from_pid)
-    {
-        let peer_desc = edge
-            .to_pid
-            .and_then(|q| by_pid.get(&q))
-            .map_or_else(String::new, |q| {
-                format!(
-                    " while pid {} ({}) holds the peer end in {}",
-                    q.pid,
-                    q.comm,
-                    q.syscall.as_deref().unwrap_or(&q.wchan)
-                )
-            });
-        let summary = format!(
-            "pid {} ({}) blocked in {} on pipe:[{ino}]{peer_desc}",
-            from.pid,
-            from.comm,
-            from.syscall.as_deref().unwrap_or("pipe I/O")
-        );
-        return DeadlockAutopsy {
-            detected: true,
-            kind: String::from("pipe_stall"),
-            summary,
-            pipes: pipes.into_iter().collect(),
-            processes: procs.to_vec(),
-            edges,
-        };
-    }
-
+    let (kind, summary) = stall_summary(&edges, &by_pid);
     DeadlockAutopsy {
-        detected: false,
-        kind: String::from("none"),
-        summary: String::new(),
+        detected: kind != "none",
+        kind: kind.to_owned(),
+        summary,
         pipes: pipes.into_iter().collect(),
         processes: procs.to_vec(),
         edges,
     }
+}
+
+fn stall_summary(
+    edges: &[WaitEdge],
+    by_pid: &BTreeMap<u32, &BlockedProc>,
+) -> (&'static str, String) {
+    let mut stalls = BTreeMap::new();
+    for edge in edges {
+        if let (Some(ino), Some(from), Some(peer)) = (
+            edge.pipe_inode,
+            by_pid.get(&edge.from_pid),
+            edge.to_pid.and_then(|pid| by_pid.get(&pid)),
+        ) {
+            let summary = stalls.entry((from.pid, ino)).or_insert_with(|| {
+                format!(
+                    "pid {} ({}) blocked in {} on pipe:[{ino}], peer holders",
+                    from.pid,
+                    from.comm,
+                    from.syscall.as_deref().unwrap_or("pipe I/O")
+                )
+            });
+            write!(
+                summary,
+                " [pid {} ({}) in {}]",
+                peer.pid,
+                peer.comm,
+                peer.syscall.as_deref().unwrap_or(&peer.wchan)
+            )
+            .ok();
+        }
+    }
+    if !stalls.is_empty() {
+        return (
+            "pipe_stall",
+            stalls.into_values().collect::<Vec<_>>().join("; "),
+        );
+    }
+    if let Some(edge) = edges.iter().find(|e| e.relation == "wait_child")
+        && let Some(from) = by_pid.get(&edge.from_pid)
+    {
+        return (
+            "wait_stall",
+            format!(
+                "pid {} ({}) waiting for a child at timeout in {}",
+                from.pid,
+                from.comm,
+                from.syscall.as_deref().unwrap_or(&from.wchan)
+            ),
+        );
+    }
+    ("none", String::new())
 }
 
 fn build_wait_edges(
@@ -1154,8 +1189,28 @@ mod tests {
     }
 
     #[test]
+    fn invalid_bytes_in_names_and_environment_are_preserved() {
+        let mut bytes = stat_line(7, "a!", 'S', 1, "99").into_bytes();
+        bytes[4] = 0xff;
+        assert_eq!(parse_stat(bytes).unwrap().comm, r"a\xff");
+        assert_eq!(
+            parse_attributed_test(b"GO_TEST_NAME=\x80\\x80\0", &mut true).as_deref(),
+            Some(r"\x80\\x80")
+        );
+    }
+
+    #[test]
+    fn a_shortened_test_name_marks_the_inspection_incomplete() {
+        let raw = format!("GO_TEST_NAME={}", "x".repeat(300));
+        let mut complete = true;
+        let value = parse_attributed_test(raw.as_bytes(), &mut complete).unwrap();
+        assert_eq!(value.len(), ATTRIBUTION_VALUE_MAX);
+        assert!(!complete);
+    }
+
+    #[test]
     fn parses_names_with_spaces_and_parentheses() {
-        let p = parse_stat(&stat_line(4242, "a (b) c", 'S', 17, "9001")).unwrap();
+        let p = parse_stat(stat_line(4242, "a (b) c", 'S', 17, "9001")).unwrap();
         assert_eq!(
             (p.pid, p.ppid, p.state, p.comm.as_str(), p.starttime),
             (4242, 17, 'S', "a (b) c", 9001)
@@ -1178,31 +1233,31 @@ mod tests {
             "new\nline",
             "",
         ] {
-            let p = parse_stat(&stat_line(77, comm, 'R', 5, "123456789")).unwrap();
+            let p = parse_stat(stat_line(77, comm, 'R', 5, "123456789")).unwrap();
             assert_eq!(
                 (p.pid, p.ppid, p.state, p.comm.as_str(), p.starttime),
                 (77, 5, 'R', comm, 123_456_789),
                 "comm {comm:?}"
             );
         }
-        let big = parse_stat(&stat_line(1, "x", 'S', 0, "18446744073709551615")).unwrap();
+        let big = parse_stat(stat_line(1, "x", 'S', 0, "18446744073709551615")).unwrap();
         assert_eq!(big.starttime, u64::MAX);
     }
 
     #[test]
     fn a_stat_line_without_a_usable_starttime_is_refused() {
         assert!(parse_stat("4242 (x) S 17 1 1 0 -1 4194560 10 0 0 0 1 2 0 0 20 0 1 0").is_none());
-        assert!(parse_stat(&stat_line(4242, "x", 'S', 17, "soon")).is_none());
-        assert!(parse_stat(&stat_line(4242, "x", 'S', 17, "-5")).is_none());
-        assert!(parse_stat(&stat_line(4242, "x", 'S', 17, "1.5")).is_none());
+        assert!(parse_stat(stat_line(4242, "x", 'S', 17, "soon")).is_none());
+        assert!(parse_stat(stat_line(4242, "x", 'S', 17, "-5")).is_none());
+        assert!(parse_stat(stat_line(4242, "x", 'S', 17, "1.5")).is_none());
     }
 
     #[test]
     fn zombie_states_are_zombies() {
-        let z = parse_stat(&stat_line(9, "sh", 'Z', 1, "4")).unwrap();
+        let z = parse_stat(stat_line(9, "sh", 'Z', 1, "4")).unwrap();
         assert!(z.is_zombie());
         assert!(
-            !parse_stat(&stat_line(9, "sh", 'S', 1, "4"))
+            !parse_stat(stat_line(9, "sh", 'S', 1, "4"))
                 .unwrap()
                 .is_zombie()
         );
@@ -1237,23 +1292,29 @@ mod tests {
     fn allowlisted_test_attribution_ignores_secrets_and_respects_priority() {
         let raw = b"SECRET_TOKEN=topsecret\0PYTEST_CURRENT_TEST=tests/a.py::t1\0NEXTEST_TEST_NAME=net::leaks_helper\0AWS_SECRET=nope\0";
         assert_eq!(
-            parse_attributed_test(raw).as_deref(),
+            parse_attributed_test(raw, &mut true).as_deref(),
             Some("net::leaks_helper")
         );
-        assert_eq!(parse_attributed_test(b"SECRET=1\0HOME=/root\0"), None);
         assert_eq!(
-            parse_attributed_test(b"GO_TEST_NAME=TestLeak\0").as_deref(),
+            parse_attributed_test(b"SECRET=1\0HOME=/root\0", &mut true),
+            None
+        );
+        assert_eq!(
+            parse_attributed_test(b"GO_TEST_NAME=TestLeak\0", &mut true).as_deref(),
             Some("TestLeak")
         );
         assert_eq!(
-            parse_attributed_test(b"CARGO_TEST_NAME=foo::bar\0").as_deref(),
+            parse_attributed_test(b"CARGO_TEST_NAME=foo::bar\0", &mut true).as_deref(),
             Some("foo::bar")
         );
         assert_eq!(
-            parse_attributed_test(b"JEST_CURRENT_TEST=suite > case\0").as_deref(),
+            parse_attributed_test(b"JEST_CURRENT_TEST=suite > case\0", &mut true).as_deref(),
             Some("suite > case")
         );
-        assert_eq!(parse_attributed_test(b"NEXTEST_TEST_NAME=   \0"), None);
+        assert_eq!(
+            parse_attributed_test(b"NEXTEST_TEST_NAME=   \0", &mut true),
+            None
+        );
     }
 
     #[test]
@@ -1305,6 +1366,7 @@ mod tests {
     #[test]
     fn deadlock_autopsy_detects_pipe_wait_cycle_and_pipe_delay_stall() {
         let parent = BlockedProc {
+            starttime: 1,
             pid: 100,
             ppid: 1,
             comm: "parent".into(),
@@ -1318,6 +1380,7 @@ mod tests {
             pipe_write_inodes: vec![],
         };
         let child = BlockedProc {
+            starttime: 1,
             pid: 101,
             ppid: 100,
             comm: "child".into(),
@@ -1351,6 +1414,7 @@ mod tests {
         );
 
         let writer = BlockedProc {
+            starttime: 1,
             pid: 200,
             ppid: 1,
             comm: "head".into(),
@@ -1371,10 +1435,34 @@ mod tests {
     }
 
     #[test]
+    fn autopsy_distinguishes_wait_only_and_mutual_pipe_dependencies() {
+        let mut parent = snapshot_blocked_proc(&p(u32::MAX, 1));
+        parent.pid = 10;
+        parent.syscall = Some("wait4".into());
+        let mut child = snapshot_blocked_proc(&p(u32::MAX, 10));
+        child.pid = 11;
+        assert_eq!(
+            analyze_deadlock(&[parent.clone(), child.clone()], &[]).kind,
+            "wait_stall"
+        );
+
+        for (proc, read, write) in [(&mut parent, 1, 2), (&mut child, 2, 1)] {
+            proc.syscall = Some("write".into());
+            proc.blocked_pipe_inode = Some(write);
+            proc.pipe_read_inodes.push(read);
+            proc.pipe_write_inodes.push(write);
+        }
+        assert_eq!(
+            analyze_deadlock(&[parent, child], &[]).kind,
+            "pipe_mutual_deadlock"
+        );
+    }
+
+    #[test]
     fn own_table_lists_this_process() {
         let me = std::process::id();
         assert!(snapshot().unwrap().iter().any(|q| q.pid == me));
-        assert_ne!(cmdline(me), "");
+        assert_ne!(cmdline(me, &mut true), "");
     }
 
     #[test]

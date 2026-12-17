@@ -20,6 +20,8 @@
 ))]
 mod cgroup;
 mod cli;
+mod evidence;
+mod html;
 mod json;
 #[cfg(all(
     target_os = "linux",
@@ -27,6 +29,7 @@ mod json;
 ))]
 mod procfs;
 mod report;
+mod sha256;
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -64,10 +67,16 @@ fn main() -> ExitCode {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn run(opts: &Options) -> ExitCode {
-    match supervise::run(opts) {
+    let result = supervise::run(opts);
+    let mut artifacts = Vec::new();
+    let mut code = match &result {
         Ok(report) => {
-            let code = report.exit_code();
-            let clean = code == 0 && report.leaks.is_empty();
+            let clean = report.exit_code() == 0
+                && report.leaks.is_empty()
+                && report
+                    .cgroup
+                    .as_ref()
+                    .is_none_or(|cg| cg.leftover_cgroup_path.is_none());
             let render = report::RenderOptions {
                 show_args: opts.show_args,
                 resources: opts.resources,
@@ -80,29 +89,44 @@ fn run(opts: &Options) -> ExitCode {
             if opts.json {
                 eprintln!("{}", report.json(opts.show_args, opts.show_resources));
             }
+            let mut status = report.exit_code();
+            let mut save = |path: &std::path::Path, role, name, body: String| {
+                if let Err(e) = std::fs::write(path, &body) {
+                    eprintln!(
+                        "subreap: cannot write {role} {} ({e})",
+                        report::escape_human(&path.to_string_lossy())
+                    );
+                    status = report::EXIT_SETUP;
+                } else if opts.evidence_path.is_some() {
+                    artifacts.push(evidence::Subject::new(role, name, body.as_bytes()));
+                }
+            };
             if let Some(path) = &opts.report_path {
                 let mut body = report.report_v2_json(opts.show_args, opts.show_resources);
                 body.push('\n');
-                if let Err(e) = std::fs::write(path, body) {
-                    eprintln!("subreap: cannot write report `{}`: {e}", path.display());
-                    return ExitCode::from(report::EXIT_SETUP);
-                }
+                save(path, "report", "report.json", body);
             }
-            if let Some(path) = &opts.evidence_path {
-                let mut body = report.evidence_v1_json(opts.show_args, opts.show_resources);
-                body.push('\n');
-                if let Err(e) = std::fs::write(path, body) {
-                    eprintln!("subreap: cannot write evidence `{}`: {e}", path.display());
-                    return ExitCode::from(report::EXIT_SETUP);
-                }
+            if let Some(path) = &opts.html_path {
+                save(path, "html", "processes.html", html::render(report, opts));
             }
-            ExitCode::from(code)
+            status
         }
         Err(message) => {
             eprintln!("subreap: {message}");
-            ExitCode::from(report::EXIT_SETUP)
+            report::EXIT_SETUP
+        }
+    };
+    if let Some(path) = &opts.evidence_path {
+        let body = evidence::receipt(opts, result.as_ref().ok(), code, artifacts);
+        if let Err(e) = std::fs::write(path, body) {
+            eprintln!(
+                "subreap: cannot write evidence {} ({e})",
+                report::escape_human(&path.to_string_lossy())
+            );
+            code = report::EXIT_SETUP;
         }
     }
+    ExitCode::from(code)
 }
 
 #[cfg(not(all(
