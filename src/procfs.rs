@@ -677,6 +677,12 @@ fn decode_syscall(nr: i64, arg0: Option<u64>, arg1: Option<u64>, arg2: Option<u6
             out_fd: None,
             wait_target_pid: None,
         },
+        40 => SyscallInfo {
+            name: String::from("sendfile"),
+            fd: arg_as_fd(arg1),
+            out_fd: arg_as_fd(arg0),
+            wait_target_pid: None,
+        },
         61 => SyscallInfo {
             name: String::from("wait4"),
             fd: None,
@@ -709,6 +715,12 @@ fn decode_syscall(nr: i64, arg0: Option<u64>, arg1: Option<u64>, arg2: Option<u6
             wait_target_pid: None,
         },
         281 => simple_syscall("epoll_pwait"),
+        326 => SyscallInfo {
+            name: String::from("copy_file_range"),
+            fd: arg_as_fd(arg0),
+            out_fd: arg_as_fd(arg2),
+            wait_target_pid: None,
+        },
         other => simple_syscall(&format!("syscall_{other}")),
     }
 }
@@ -757,6 +769,12 @@ fn decode_syscall(nr: i64, arg0: Option<u64>, arg1: Option<u64>, arg2: Option<u6
             },
         },
         22 => simple_syscall("epoll_pwait"),
+        71 => SyscallInfo {
+            name: String::from("sendfile"),
+            fd: arg_as_fd(arg1),
+            out_fd: arg_as_fd(arg0),
+            wait_target_pid: None,
+        },
         72 => simple_syscall("pselect6"),
         73 => simple_syscall("ppoll"),
         76 => SyscallInfo {
@@ -768,6 +786,12 @@ fn decode_syscall(nr: i64, arg0: Option<u64>, arg1: Option<u64>, arg2: Option<u6
         98 => simple_syscall("futex"),
         101 => simple_syscall("nanosleep"),
         115 => simple_syscall("clock_nanosleep"),
+        285 => SyscallInfo {
+            name: String::from("copy_file_range"),
+            fd: arg_as_fd(arg0),
+            out_fd: arg_as_fd(arg2),
+            wait_target_pid: None,
+        },
         other => simple_syscall(&format!("syscall_{other}")),
     }
 }
@@ -860,7 +884,7 @@ pub(crate) fn snapshot_blocked_proc(p: &Proc) -> BlockedProc {
 
     let blocked_pipe_inode = resolve_blocked_pipe(syscall.as_ref(), &wchan, &pipe_fds);
     let syscall_fd = syscall.as_ref().and_then(|s| {
-        if s.name == "splice" {
+        if matches!(s.name.as_str(), "splice" | "sendfile" | "copy_file_range") {
             if wchan_is_pipe_write(&wchan) {
                 s.out_fd.or(s.fd)
             } else if wchan_is_pipe_read(&wchan) {
@@ -914,7 +938,7 @@ fn resolve_blocked_pipe(
         {
             return Some(inode);
         }
-        if sc.name == "splice" {
+        if matches!(sc.name.as_str(), "splice" | "sendfile" | "copy_file_range") {
             if wchan_is_pipe_write(wchan)
                 && let Some(fd) = sc.out_fd
                 && let Some(&(inode, _)) = pipe_fds.get(&fd)
@@ -962,8 +986,10 @@ fn is_write_blocked(p: &BlockedProc) -> bool {
     p.blocked_pipe_inode.is_some()
         && (matches!(p.syscall.as_deref(), Some("write" | "writev"))
             || wchan_is_pipe_write(&p.wchan)
-            || (p.syscall.as_deref() == Some("splice")
-                && !wchan_is_pipe_read(&p.wchan)
+            || (matches!(
+                p.syscall.as_deref(),
+                Some("splice" | "sendfile" | "copy_file_range")
+            ) && !wchan_is_pipe_read(&p.wchan)
                 && p.blocked_pipe_inode
                     .is_some_and(|ino| p.pipe_write_inodes.contains(&ino))))
 }
@@ -972,8 +998,10 @@ fn is_read_blocked(p: &BlockedProc) -> bool {
     p.blocked_pipe_inode.is_some()
         && (matches!(p.syscall.as_deref(), Some("read" | "readv"))
             || wchan_is_pipe_read(&p.wchan)
-            || (p.syscall.as_deref() == Some("splice")
-                && !wchan_is_pipe_write(&p.wchan)
+            || (matches!(
+                p.syscall.as_deref(),
+                Some("splice" | "sendfile" | "copy_file_range")
+            ) && !wchan_is_pipe_write(&p.wchan)
                 && p.blocked_pipe_inode.is_some_and(|ino| {
                     !p.pipe_write_inodes.contains(&ino) && p.pipe_read_inodes.contains(&ino)
                 })))

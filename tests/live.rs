@@ -297,30 +297,23 @@ fn closed_stdio_orphan_really_holds_no_stream_and_is_left_alone_without_the_flag
     assert_eq!(number(&json, "survivors"), 1);
     assert_eq!(field(leaks(&json), "terminated"), "false");
     // Why a runner that waits for output to close never sees this process:
-    // it holds no descriptor 0, 1 or 2 at all.
+    // it holds no inherited stdio pipe or stream (fds 0/1/2 are closed, or
+    // reopened to `/dev/null` by Rust-based `uutils` `sleep` on Ubuntu 26.04+).
     let pid = pid_from(&pidfile);
-    let fds: Vec<String> = fs::read_dir(format!("/proc/{pid}/fd"))
-        .map(|d| {
-            d.flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-    assert!(
-        !fds.is_empty() || !gone(pid),
-        "the survivor is still running"
-    );
-    for std_fd in ["0", "1", "2"] {
-        assert!(
-            !fds.iter().any(|f| f == std_fd),
-            "fd {std_fd} is still open in {fds:?}"
-        );
-    }
-    // subreap is gone, so init (or the nearest subreaper above) has it now.
     assert!(
         !gone(pid),
         "without --kill-orphans the survivor keeps running (parent was {subreap_pid})"
     );
+    for std_fd in ["0", "1", "2"] {
+        if let Ok(target) = fs::read_link(format!("/proc/{pid}/fd/{std_fd}")) {
+            assert_eq!(
+                target,
+                Path::new("/dev/null"),
+                "fd {std_fd} still holds an open stream: {}",
+                target.display()
+            );
+        }
+    }
 }
 
 #[test]
@@ -1694,7 +1687,7 @@ fn pipe_stall_lists_sleep_before_waiting_shell_in_summary_edges_and_html() {
     let summary = human
         .lines()
         .find(|l| l.contains("AUTOPSY (pipe_stall)"))
-        .expect("pipe stall");
+        .unwrap_or_else(|| panic!("expected AUTOPSY (pipe_stall) in:\n{human}"));
     assert!(
         summary.find("(sleep)").unwrap() < summary.find("(bash)").unwrap(),
         "{summary}"
