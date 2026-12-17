@@ -434,7 +434,7 @@ fn table<'a>(all: &'a [Table], name: &str) -> &'a Table {
 /// The only tables this manifest may hold. Anything else, however spelled
 /// (a quoted or escaped key, `[dependencies.x]`, `[target.*.dependencies]`,
 /// `[[bin]]`, `[patch]`, `[workspace.dependencies]`), is refused.
-const ALLOWED_TABLES: [&str; 10] = [
+const ALLOWED_TABLES: [&str; 11] = [
     "",
     "workspace",
     "workspace.lints.rust",
@@ -443,6 +443,7 @@ const ALLOWED_TABLES: [&str; 10] = [
     "profile.dev",
     "profile.test",
     "package",
+    "package.metadata.binstall",
     "lints.rust",
     "lints.clippy",
 ];
@@ -502,6 +503,14 @@ fn manifest_problem(manifest: &str) -> Option<String> {
                     }
                 }
             }
+            // Where `cargo binstall` finds the release archives; cargo ignores it.
+            "package.metadata.binstall" => {
+                for line in &t.lines {
+                    if !matches!(key_of(line), Some("pkg-url" | "bin-dir" | "pkg-fmt")) {
+                        return Some(format!("[package.metadata.binstall] key {line}"));
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -554,6 +563,8 @@ fn the_manifest_has_no_dependencies_targets_or_build_script() {
 fn the_manifest_check_refuses_every_way_in() {
     let base = "[workspace]\nresolver = \"3\"\nmembers = [\".\"]\n\n[package]\nname = \"x\"\n\n[dependencies]\n";
     assert_eq!(manifest_problem(base), None);
+    let binstall = format!("{base}\n[package.metadata.binstall]\npkg-fmt = \"tgz\"\n");
+    assert_eq!(manifest_problem(&binstall), None);
     for (what, extra) in [
         ("a dependency", "serde = \"1\"\n"),
         ("an inline table", "serde = { version = \"1\" }\n"),
@@ -601,6 +612,14 @@ fn the_manifest_check_refuses_every_way_in() {
         (
             "a replace",
             "\n[replace]\n\"serde:1.0.0\" = { path = \"x\" }\n",
+        ),
+        (
+            "other metadata",
+            "\n[package.metadata.other]\npkg-fmt = \"tgz\"\n",
+        ),
+        (
+            "another binstall key",
+            "\n[package.metadata.binstall]\nserde = \"1\"\n",
         ),
         ("a bin target", "\n[[bin]]\nname = \"y\"\npath = \"y.rs\"\n"),
         ("a lib target", "\n[lib]\npath = \"y.rs\"\n"),

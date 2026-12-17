@@ -120,6 +120,10 @@ cargo install --path .       # or: cargo build --release, then copy target/relea
 Needs Rust 1.96 or newer (the repository pins 1.99.1 in `rust-toolchain.toml`).
 No crates are downloaded: there are none.
 
+**Prebuilt binaries** for Linux (x86-64, arm64) ship with each tagged release.
+Run `cargo binstall subreap`, or download the archive and `SHA256SUMS` from the
+release page and check it with `sha256sum -c SHA256SUMS --ignore-missing`.
+
 ## GitHub Action
 
 A composite action lives at [`action.yml`](action.yml) and builds `subreap`
