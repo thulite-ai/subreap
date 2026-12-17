@@ -169,9 +169,16 @@ fn wait_for(file: &Path) {
 
 /// A command that leaves a live grandchild with stdin, stdout and stderr all
 /// closed: the case `cargo nextest` cannot see. The grandchild's pid goes to
-/// `$PIDFILE`. `{tail}` is run after it, in the command itself.
+/// `$PIDFILE`, and the parent waits until the grandchild has closed stdio and
+/// completed `exec sleep 30` so slow runners (and `dash`) cannot race ahead.
+/// `{tail}` is run after it, in the command itself.
 fn closed_stdio_orphan(tail: &str) -> String {
-    format!("( sleep 30 <&- >&- 2>&- & echo $! > \"$PIDFILE\" ); {tail}")
+    format!(
+        "( ( exec <&- >&- 2>&-; exec sleep 30 ) & echo $! > \"$PIDFILE\" ); \
+         read -r _p < \"$PIDFILE\"; \
+         while ! {{ read -r _c < \"/proc/$_p/comm\" 2>/dev/null && [ \"$_c\" = sleep ]; }}; do :; done; \
+         {tail}"
+    )
 }
 
 // ---- the verdicts ----

@@ -614,6 +614,7 @@ enum PipeEnd {
 pub(crate) struct SyscallInfo {
     pub(crate) name: String,
     pub(crate) fd: Option<u32>,
+    pub(crate) out_fd: Option<u32>,
     pub(crate) wait_target_pid: Option<i32>,
 }
 
@@ -630,7 +631,8 @@ pub(crate) fn parse_syscall(text: &str) -> Option<SyscallInfo> {
     }
     let arg0 = cols.get(1).and_then(|s| parse_hex_u64(s));
     let arg1 = cols.get(2).and_then(|s| parse_hex_u64(s));
-    Some(decode_syscall(nr, arg0, arg1))
+    let arg2 = cols.get(3).and_then(|s| parse_hex_u64(s));
+    Some(decode_syscall(nr, arg0, arg1, arg2))
 }
 
 fn parse_hex_u64(s: &str) -> Option<u64> {
@@ -649,36 +651,42 @@ fn arg_as_signed_pid(arg: Option<u64>) -> Option<i32> {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn decode_syscall(nr: i64, arg0: Option<u64>, arg1: Option<u64>) -> SyscallInfo {
+fn decode_syscall(nr: i64, arg0: Option<u64>, arg1: Option<u64>, arg2: Option<u64>) -> SyscallInfo {
     match nr {
         0 => SyscallInfo {
             name: String::from("read"),
             fd: arg_as_fd(arg0),
+            out_fd: None,
             wait_target_pid: None,
         },
         1 => SyscallInfo {
             name: String::from("write"),
             fd: arg_as_fd(arg0),
+            out_fd: None,
             wait_target_pid: None,
         },
         19 => SyscallInfo {
             name: String::from("readv"),
             fd: arg_as_fd(arg0),
+            out_fd: None,
             wait_target_pid: None,
         },
         20 => SyscallInfo {
             name: String::from("writev"),
             fd: arg_as_fd(arg0),
+            out_fd: None,
             wait_target_pid: None,
         },
         61 => SyscallInfo {
             name: String::from("wait4"),
             fd: None,
+            out_fd: None,
             wait_target_pid: arg_as_signed_pid(arg0),
         },
         247 => SyscallInfo {
             name: String::from("waitid"),
             fd: None,
+            out_fd: None,
             // P_PID == 1 -> arg1 is the target pid; otherwise any child (-1).
             wait_target_pid: if arg0 == Some(1) {
                 arg_as_signed_pid(arg1)
@@ -694,43 +702,54 @@ fn decode_syscall(nr: i64, arg0: Option<u64>, arg1: Option<u64>) -> SyscallInfo 
         232 => simple_syscall("epoll_wait"),
         270 => simple_syscall("pselect6"),
         271 => simple_syscall("ppoll"),
-        275 => simple_syscall("splice"),
+        275 => SyscallInfo {
+            name: String::from("splice"),
+            fd: arg_as_fd(arg0),
+            out_fd: arg_as_fd(arg2),
+            wait_target_pid: None,
+        },
         281 => simple_syscall("epoll_pwait"),
         other => simple_syscall(&format!("syscall_{other}")),
     }
 }
 
 #[cfg(target_arch = "aarch64")]
-fn decode_syscall(nr: i64, arg0: Option<u64>, arg1: Option<u64>) -> SyscallInfo {
+fn decode_syscall(nr: i64, arg0: Option<u64>, arg1: Option<u64>, arg2: Option<u64>) -> SyscallInfo {
     match nr {
         63 => SyscallInfo {
             name: String::from("read"),
             fd: arg_as_fd(arg0),
+            out_fd: None,
             wait_target_pid: None,
         },
         64 => SyscallInfo {
             name: String::from("write"),
             fd: arg_as_fd(arg0),
+            out_fd: None,
             wait_target_pid: None,
         },
         65 => SyscallInfo {
             name: String::from("readv"),
             fd: arg_as_fd(arg0),
+            out_fd: None,
             wait_target_pid: None,
         },
         66 => SyscallInfo {
             name: String::from("writev"),
             fd: arg_as_fd(arg0),
+            out_fd: None,
             wait_target_pid: None,
         },
         260 => SyscallInfo {
             name: String::from("wait4"),
             fd: None,
+            out_fd: None,
             wait_target_pid: arg_as_signed_pid(arg0),
         },
         95 => SyscallInfo {
             name: String::from("waitid"),
             fd: None,
+            out_fd: None,
             wait_target_pid: if arg0 == Some(1) {
                 arg_as_signed_pid(arg1)
             } else {
@@ -740,7 +759,12 @@ fn decode_syscall(nr: i64, arg0: Option<u64>, arg1: Option<u64>) -> SyscallInfo 
         22 => simple_syscall("epoll_pwait"),
         72 => simple_syscall("pselect6"),
         73 => simple_syscall("ppoll"),
-        76 => simple_syscall("splice"),
+        76 => SyscallInfo {
+            name: String::from("splice"),
+            fd: arg_as_fd(arg0),
+            out_fd: arg_as_fd(arg2),
+            wait_target_pid: None,
+        },
         98 => simple_syscall("futex"),
         101 => simple_syscall("nanosleep"),
         115 => simple_syscall("clock_nanosleep"),
@@ -752,6 +776,7 @@ fn simple_syscall(name: &str) -> SyscallInfo {
     SyscallInfo {
         name: name.to_owned(),
         fd: None,
+        out_fd: None,
         wait_target_pid: None,
     }
 }
@@ -834,6 +859,25 @@ pub(crate) fn snapshot_blocked_proc(p: &Proc) -> BlockedProc {
     }
 
     let blocked_pipe_inode = resolve_blocked_pipe(syscall.as_ref(), &wchan, &pipe_fds);
+    let syscall_fd = syscall.as_ref().and_then(|s| {
+        if s.name == "splice" {
+            if wchan_is_pipe_write(&wchan) {
+                s.out_fd.or(s.fd)
+            } else if wchan_is_pipe_read(&wchan) {
+                s.fd.or(s.out_fd)
+            } else {
+                s.out_fd
+                    .filter(|fd| {
+                        pipe_fds.get(fd).is_some_and(|&(_, end)| {
+                            matches!(end, PipeEnd::Write | PipeEnd::ReadWrite)
+                        })
+                    })
+                    .or(s.fd)
+            }
+        } else {
+            s.fd
+        }
+    });
     BlockedProc {
         starttime: p.starttime,
         pid: p.pid,
@@ -841,7 +885,7 @@ pub(crate) fn snapshot_blocked_proc(p: &Proc) -> BlockedProc {
         comm: p.comm.clone(),
         state: p.state,
         syscall: syscall.as_ref().map(|s| s.name.clone()),
-        syscall_fd: syscall.as_ref().and_then(|s| s.fd),
+        syscall_fd,
         wait_target_pid: syscall.as_ref().and_then(|s| s.wait_target_pid),
         blocked_pipe_inode,
         wchan,
@@ -850,26 +894,61 @@ pub(crate) fn snapshot_blocked_proc(p: &Proc) -> BlockedProc {
     }
 }
 
+fn wchan_is_pipe_write(wchan: &str) -> bool {
+    wchan.contains("pipe_write") || wchan.contains("pipe_wait_writable")
+}
+
+fn wchan_is_pipe_read(wchan: &str) -> bool {
+    wchan.contains("pipe_read") || wchan.contains("pipe_wait_readable")
+}
+
 fn resolve_blocked_pipe(
     syscall: Option<&SyscallInfo>,
     wchan: &str,
     pipe_fds: &BTreeMap<u32, (u64, PipeEnd)>,
 ) -> Option<u64> {
-    if let Some(sc) = syscall
-        && matches!(sc.name.as_str(), "write" | "writev" | "read" | "readv")
-        && let Some(fd) = sc.fd
-        && let Some(&(inode, _)) = pipe_fds.get(&fd)
-    {
-        return Some(inode);
+    if let Some(sc) = syscall {
+        if matches!(sc.name.as_str(), "write" | "writev" | "read" | "readv")
+            && let Some(fd) = sc.fd
+            && let Some(&(inode, _)) = pipe_fds.get(&fd)
+        {
+            return Some(inode);
+        }
+        if sc.name == "splice" {
+            if wchan_is_pipe_write(wchan)
+                && let Some(fd) = sc.out_fd
+                && let Some(&(inode, _)) = pipe_fds.get(&fd)
+            {
+                return Some(inode);
+            }
+            if wchan_is_pipe_read(wchan)
+                && let Some(fd) = sc.fd
+                && let Some(&(inode, _)) = pipe_fds.get(&fd)
+            {
+                return Some(inode);
+            }
+            if let Some(fd) = sc.out_fd
+                && let Some(&(inode, end)) = pipe_fds.get(&fd)
+                && matches!(end, PipeEnd::Write | PipeEnd::ReadWrite)
+            {
+                return Some(inode);
+            }
+            if let Some(fd) = sc.fd
+                && let Some(&(inode, end)) = pipe_fds.get(&fd)
+                && matches!(end, PipeEnd::Read | PipeEnd::ReadWrite)
+            {
+                return Some(inode);
+            }
+        }
     }
-    if wchan.contains("pipe_write") {
+    if wchan_is_pipe_write(wchan) {
         let mut writes = pipe_fds
             .values()
             .filter(|&&(_, end)| matches!(end, PipeEnd::Write | PipeEnd::ReadWrite))
             .map(|&(ino, _)| ino);
         return writes.next();
     }
-    if wchan.contains("pipe_read") {
+    if wchan_is_pipe_read(wchan) {
         let mut reads = pipe_fds
             .values()
             .filter(|&&(_, end)| matches!(end, PipeEnd::Read | PipeEnd::ReadWrite))
@@ -882,12 +961,22 @@ fn resolve_blocked_pipe(
 fn is_write_blocked(p: &BlockedProc) -> bool {
     p.blocked_pipe_inode.is_some()
         && (matches!(p.syscall.as_deref(), Some("write" | "writev"))
-            || p.wchan.contains("pipe_write"))
+            || wchan_is_pipe_write(&p.wchan)
+            || (p.syscall.as_deref() == Some("splice")
+                && !wchan_is_pipe_read(&p.wchan)
+                && p.blocked_pipe_inode
+                    .is_some_and(|ino| p.pipe_write_inodes.contains(&ino))))
 }
 
 fn is_read_blocked(p: &BlockedProc) -> bool {
     p.blocked_pipe_inode.is_some()
-        && (matches!(p.syscall.as_deref(), Some("read" | "readv")) || p.wchan.contains("pipe_read"))
+        && (matches!(p.syscall.as_deref(), Some("read" | "readv"))
+            || wchan_is_pipe_read(&p.wchan)
+            || (p.syscall.as_deref() == Some("splice")
+                && !wchan_is_pipe_write(&p.wchan)
+                && p.blocked_pipe_inode.is_some_and(|ino| {
+                    !p.pipe_write_inodes.contains(&ino) && p.pipe_read_inodes.contains(&ino)
+                })))
 }
 
 fn is_wait_blocked(p: &BlockedProc) -> bool {
@@ -1432,6 +1521,42 @@ mod tests {
         assert_eq!(stall.kind, "pipe_delay_stall");
         assert!(stall.summary.contains("pipe:[77777]"));
         assert!(stall.summary.contains("--pipe-delay-ms"));
+
+        // Linux 6.8+ and GNU coreutils 9.4+ `head` use `splice(2)` with wchan
+        // `pipe_wait_writable` when copying from `/dev/zero` to a pipe.
+        let splice_nr = if cfg!(target_arch = "aarch64") {
+            76
+        } else {
+            275
+        };
+        let parsed = parse_syscall(&format!("{splice_nr} 0x3 0x0 0x2 0x0 0x10000 0x0")).unwrap();
+        assert_eq!(parsed.name, "splice");
+        assert_eq!(parsed.fd, Some(3));
+        assert_eq!(parsed.out_fd, Some(2));
+        let mut fds = BTreeMap::new();
+        fds.insert(2, (88888, PipeEnd::Write));
+        assert_eq!(
+            resolve_blocked_pipe(Some(&parsed), "pipe_wait_writable", &fds),
+            Some(88888)
+        );
+        let spliced = BlockedProc {
+            starttime: 1,
+            pid: 201,
+            ppid: 1,
+            comm: "head".into(),
+            state: 'S',
+            syscall: Some("splice".into()),
+            syscall_fd: Some(2),
+            wait_target_pid: None,
+            blocked_pipe_inode: Some(88888),
+            wchan: "pipe_wait_writable".into(),
+            pipe_read_inodes: vec![],
+            pipe_write_inodes: vec![88888],
+        };
+        let splice_stall = analyze_deadlock(&[spliced], &[(88888, "stderr")]);
+        assert!(splice_stall.detected);
+        assert_eq!(splice_stall.kind, "pipe_delay_stall");
+        assert!(splice_stall.summary.contains("splice"));
     }
 
     #[test]

@@ -470,7 +470,11 @@ mod tests {
         assert_eq!(rc, 0);
         assert_eq!(old.handler, on_signal as extern "C" fn(c_int) as usize);
         assert_eq!(old.flags & SA_RESTART, SA_RESTART);
-        assert_eq!(old.mask, [0; 16]);
+        // Linux `rt_sigaction` only writes the first 64 signal bits (one u64
+        // word on 64-bit targets); glibc copies the full 128-byte sigset_t
+        // from its stack buffer, so later words can carry uninitialised bytes
+        // (observed on aarch64 glibc).
+        assert_eq!(old.mask.first().copied(), Some(0));
     }
 
     const F_GETFD: c_int = 1;
