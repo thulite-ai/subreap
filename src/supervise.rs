@@ -31,14 +31,16 @@
 
 use crate::cgroup::{CgroupHandle, CgroupSetup};
 use crate::cli::Options;
-use crate::procfs::{self, Proc};
+use crate::procfs::{self, InheritedFds, LockContext, Proc};
 use crate::report::{DeadlockAutopsy, Leak, Report, State, TimelineEvent};
 use crate::sys::{self, PidFdOpen, Reaped, WaitStatus};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::path::PathBuf;
+use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -104,6 +106,10 @@ struct Tracker {
     inspect_resources: bool,
     /// Include raw file/lock/GPU paths in resource forensics (`--show-resources`).
     show_resources: bool,
+    /// Include supervisor-inherited FDs (`>= 3`) without subtracting them.
+    include_inherited_fds: bool,
+    /// Descriptors already open in `subreap` at startup.
+    inherited_fds: InheritedFds,
     /// Optional ephemeral cgroup v2 confining this run.
     cgroup: Option<CgroupHandle>,
     /// Whether `cgroup.kill` was invoked during hard cleanup.
@@ -126,6 +132,8 @@ impl Tracker {
             show_args: false,
             inspect_resources: true,
             show_resources: false,
+            include_inherited_fds: false,
+            inherited_fds: InheritedFds::default(),
             cgroup: None,
             killed_via_cgroup: false,
             timeline: Vec::new(),
@@ -165,7 +173,7 @@ impl Tracker {
             .iter()
             .filter(|p| p.ppid == me && p.pid != command && p.is_zombie())
         {
-            let mut leak = leak_of(p, self.show_args, false, false);
+            let mut leak = leak_of(p, self.show_args, false, false, None);
             match sys::reap_pid(p.pid).map_err(|e| format!("waitpid failed: {e}"))? {
                 Reaped::Child(pid, status) => {
                     let how = describe(status);
@@ -270,15 +278,35 @@ impl Tracker {
     }
 
     /// Snapshots live descendants right before timeout cleanup and analyzes
-    /// pipe/wait deadlock cycles and `--pipe-delay-ms` stalls.
+    /// pipe/wait deadlock cycles, `--pipe-delay-ms` stalls, `flock` lock
+    /// contention, and FIFO open stalls.
     fn deadlock_autopsy(
         &mut self,
         held_subreap_pipes: &[(u64, &'static str)],
     ) -> Result<DeadlockAutopsy, String> {
         let mut live = self.live()?;
         live.sort_unstable_by_key(|p| p.pid);
-        let blocked: Vec<_> = live.iter().map(procfs::snapshot_blocked_proc).collect();
-        let autopsy = procfs::analyze_deadlock(&blocked, held_subreap_pipes);
+        let blocked: Vec<_> = live
+            .iter()
+            .map(|p| procfs::snapshot_blocked_proc(p, &self.inherited_fds))
+            .collect();
+        let mut lock_ctx = LockContext::default();
+        if blocked.iter().any(procfs::is_lock_blocked) {
+            lock_ctx.locks = procfs::read_proc_locks();
+            for bp in &blocked {
+                if procfs::is_lock_blocked(bp)
+                    && let Some(fd) = bp.syscall_fd
+                    && let Some(dev_ino) = procfs::read_fd_dev_ino(bp.pid, fd)
+                {
+                    lock_ctx.blocked_lock_inodes.insert(bp.pid, dev_ino);
+                }
+                let open = procfs::read_open_file_inodes(bp.pid, &self.inherited_fds);
+                if !open.is_empty() {
+                    lock_ctx.proc_open_inodes.insert(bp.pid, open);
+                }
+            }
+        }
+        let autopsy = procfs::analyze_deadlock_with_locks(&blocked, held_subreap_pipes, &lock_ctx);
         if autopsy.detected {
             self.record(
                 "deadlock_autopsy",
@@ -359,7 +387,7 @@ impl Tracker {
         let mut live_at_exit: BTreeSet<Ident> = BTreeSet::new();
         for p in &first {
             if p.is_zombie() {
-                leaks.insert(p.ident(), leak_of(p, self.show_args, false, false));
+                leaks.insert(p.ident(), leak_of(p, self.show_args, false, false, None));
             } else {
                 live_at_exit.insert(p.ident());
             }
@@ -374,6 +402,7 @@ impl Tracker {
             }
             thread::sleep(SCAN_POLL);
         };
+        let inherited = (!self.include_inherited_fds).then_some(&self.inherited_fds);
         for p in &last {
             // A process that was running when the command exited and has
             // since ended on its own, its status waiting here for us, is a
@@ -386,6 +415,7 @@ impl Tracker {
                 self.show_args,
                 self.inspect_resources,
                 self.show_resources,
+                inherited,
             );
             let slot = leaks.entry(p.ident()).or_insert_with(|| fresh.clone());
             if !p.is_zombie() {
@@ -420,40 +450,92 @@ impl Tracker {
     }
 }
 
-fn leak_of(p: &Proc, show_args: bool, inspect_resources: bool, show_resources: bool) -> Leak {
+fn leak_of(
+    p: &Proc,
+    show_args: bool,
+    inspect_resources: bool,
+    show_resources: bool,
+    inherited: Option<&InheritedFds>,
+) -> Leak {
     let is_live = !p.is_zombie();
     let mut metadata_complete = true;
+    let mut comm = p.comm.clone();
+    // Arguments stay out of the process unless the report will show them.
+    // A zombie has no command line to read; its pid may be reused soon.
+    let mut cmdline = if show_args && is_live {
+        procfs::cmdline(p.pid, &mut metadata_complete)
+    } else {
+        String::new()
+    };
+    // Allowlisted env keys only; zombies have no readable /proc/<pid>/environ.
+    let attributed_test = if is_live {
+        procfs::read_attributed_test(p.pid, &mut metadata_complete)
+    } else {
+        None
+    };
+    let resources = if is_live && inspect_resources {
+        Some(procfs::inspect_resources(
+            p.pid,
+            p.starttime,
+            show_resources,
+            inherited,
+        ))
+    } else {
+        None
+    };
+    // Re-sample `comm` after inspection so a freshly forked orphan that
+    // completed `execve` (e.g. `setsid sleep`) is not misreported as `sh`.
+    if is_live
+        && let Some(now) = procfs::read_proc(p.pid)
+        && now.starttime == p.starttime
+        && !now.is_zombie()
+        && now.comm != comm
+    {
+        comm = now.comm;
+        if show_args {
+            let mut refreshed = true;
+            let updated = procfs::cmdline(p.pid, &mut refreshed);
+            if !updated.is_empty() {
+                cmdline = updated;
+                metadata_complete &= refreshed;
+            }
+        }
+    }
     Leak {
         pid: p.pid,
         starttime: p.starttime,
         ppid: p.ppid,
         state: if is_live { State::Live } else { State::Zombie },
-        comm: p.comm.clone(),
-        // Arguments stay out of the process unless the report will show them.
-        // A zombie has no command line to read; its pid may be reused soon.
-        cmdline: if show_args && is_live {
-            procfs::cmdline(p.pid, &mut metadata_complete)
-        } else {
-            String::new()
-        },
-        // Allowlisted env keys only; zombies have no readable /proc/<pid>/environ.
-        attributed_test: if is_live {
-            procfs::read_attributed_test(p.pid, &mut metadata_complete)
-        } else {
-            None
-        },
+        comm,
+        cmdline,
+        attributed_test,
         metadata_complete,
-        resources: if is_live && inspect_resources {
-            Some(procfs::inspect_resources(
-                p.pid,
-                p.starttime,
-                show_resources,
-            ))
-        } else {
-            None
-        },
+        resources,
         terminated: false,
         wait_status: None,
+    }
+}
+
+/// Re-samples `comm` for live leaks right before cleanup or reporting so
+/// pre-exec races (e.g. `sh` execing `setsid sleep`) resolve to the final
+/// executable name.
+fn refresh_live_comms(leaks: &mut [Leak], show_args: bool) {
+    for l in leaks.iter_mut().filter(|l| l.state == State::Live) {
+        if let Some(now) = procfs::read_proc(l.pid)
+            && now.starttime == l.starttime
+            && !now.is_zombie()
+            && now.comm != l.comm
+        {
+            l.comm = now.comm;
+            if show_args {
+                let mut complete = true;
+                let updated = procfs::cmdline(l.pid, &mut complete);
+                if !updated.is_empty() {
+                    l.cmdline = updated;
+                    l.metadata_complete &= complete;
+                }
+            }
+        }
     }
 }
 
@@ -661,10 +743,13 @@ fn finish_outcome(
             };
             tracker.record("command_exited", exit_desc);
             let (mut leaks, settled) = tracker.audit(Duration::from_millis(opts.grace_ms))?;
+            refresh_live_comms(&mut leaks, opts.show_args);
             report.settled = settled;
             if opts.kill_orphans && leaks.iter().any(|l| l.state == State::Live) {
                 report.cleanup_requested = true;
                 tracker.kill_tree(Duration::from_millis(opts.kill_wait_ms))?;
+            } else {
+                refresh_live_comms(&mut leaks, opts.show_args);
             }
             for l in &mut leaks {
                 l.terminated = tracker.signalled.contains(&(l.pid, l.starttime));
@@ -688,12 +773,23 @@ fn finish_outcome(
 ///
 /// An `Err` is a setup failure (exit code 2), not a verdict on the command.
 pub(crate) fn run(opts: &Options) -> Result<Report, String> {
+    run_with_env(opts, &[])
+}
+
+/// Runs `opts` with optional extra environment variables passed only to the
+/// spawned child command (used by `subreap demo`).
+pub(crate) fn run_with_env(opts: &Options, extra_env: &[(&str, &OsStr)]) -> Result<Report, String> {
     let me = std::process::id();
+    // Snapshot inherited supervisor FDs before opening cgroup or tiny-pipe FDs.
+    let inherited_fds = InheritedFds::snapshot_self();
     init_supervisor()?;
 
     let (program, args) = opts.command.split_first().ok_or("no command given")?;
     let mut cmd = Command::new(program);
     cmd.args(args);
+    for &(k, v) in extra_env {
+        cmd.env(k, v);
+    }
 
     let mut active_cgroup = None;
     let mut unavailable_cgroup = None;
@@ -727,6 +823,8 @@ pub(crate) fn run(opts: &Options) -> Result<Report, String> {
     tracker.show_args = opts.show_args;
     tracker.inspect_resources = opts.resources;
     tracker.show_resources = opts.show_resources;
+    tracker.include_inherited_fds = opts.include_inherited_fds;
+    tracker.inherited_fds = inherited_fds;
     if let Some(cg) = active_cgroup {
         tracker.record(
             "cgroup_attached",
@@ -743,6 +841,7 @@ pub(crate) fn run(opts: &Options) -> Result<Report, String> {
     let mut report = Report {
         command_pid: child_pid,
         timeout_ms: opts.timeout_ms,
+        exit_mode: opts.exit_mode,
         pipe_capacity: tiny.as_ref().map(|t| t.capacity),
         ..Report::default()
     };
@@ -782,6 +881,140 @@ pub(crate) fn run(opts: &Options) -> Result<Report, String> {
     );
     report.timeline = tracker.timeline;
     Ok(report)
+}
+
+// ---- self-contained `subreap demo` worker ----
+
+const DEMO_SENTINEL: &str = "__subreap_demo_worker";
+const DEMO_LOCK_ENV: &str = "SUBREAP_DEMO_LOCK";
+const DEMO_READY_ENV: &str = "SUBREAP_DEMO_READY";
+
+struct RemoveDirOnDrop(PathBuf);
+
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).ok();
+    }
+}
+
+/// Runs the internal stage of `subreap demo` when re-executed by `run_demo`.
+/// Returns `None` for every normal invocation.
+pub(crate) fn maybe_run_demo_worker() -> Option<ExitCode> {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let [tag, stage] = args.as_slice() else {
+        return None;
+    };
+    if tag != DEMO_SENTINEL {
+        return None;
+    }
+    let lock_path = PathBuf::from(std::env::var_os(DEMO_LOCK_ENV)?);
+    let ready_path = PathBuf::from(std::env::var_os(DEMO_READY_ENV)?);
+    let ok = match stage.to_str() {
+        Some("1") => demo_stage_parent(&ready_path),
+        Some("2") => demo_stage_session_leader(),
+        Some("3") => demo_stage_orphan(&lock_path, &ready_path),
+        _ => false,
+    };
+    Some(if ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+fn demo_stage_parent(ready_path: &std::path::Path) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let mut cmd = Command::new(exe);
+    cmd.args([DEMO_SENTINEL, "2"])
+        .env("NEXTEST_TEST_NAME", "demo::leaked_worker")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    sys::pre_exec_setsid(&mut cmd);
+    let Ok(mut mid) = cmd.spawn() else {
+        return false;
+    };
+    let _ = mid.wait();
+    let deadline = after(Duration::from_secs(5));
+    while !ready_path.exists() && !reached(deadline) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    ready_path.exists()
+}
+
+fn demo_stage_session_leader() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    Command::new(exe)
+        .args([DEMO_SENTINEL, "3"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .is_ok()
+}
+
+fn demo_stage_orphan(lock_path: &std::path::Path, ready_path: &std::path::Path) -> bool {
+    let _ = sys::set_process_name(c"demo-worker");
+    let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") else {
+        return false;
+    };
+    let Ok(lock_file) = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)
+    else {
+        return false;
+    };
+    if sys::flock_exclusive(&lock_file).is_err() {
+        return false;
+    }
+    // Close fds 0, 1, 2 after Rust std init so `/proc/<pid>/fd` has no stdio.
+    sys::close_stdio();
+    if std::fs::write(ready_path, b"ok").is_err() {
+        return false;
+    }
+    thread::sleep(Duration::from_secs(30));
+    drop(listener);
+    drop(lock_file);
+    true
+}
+
+/// Runs a self-contained demonstration with a double-forked `setsid`
+/// closed-stdio orphan holding an ephemeral `127.0.0.1:<port>` TCP listener
+/// and an exclusive `flock` temp file, cleaning up cleanly so zero orphans or
+/// temp files survive.
+pub(crate) fn run_demo(opts: &Options) -> Result<(Report, Options), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("cannot locate subreap binary: {e}"))?;
+    let dir = std::env::temp_dir().join(format!(
+        "subreap-demo-{}-{}",
+        std::process::id(),
+        Instant::now().elapsed().as_nanos()
+    ));
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("cannot create demo temp dir {}: {e}", dir.display()))?;
+    let _cleanup = RemoveDirOnDrop(dir.clone());
+    let lock_path = dir.join("worker.lock");
+    let ready_path = dir.join("ready");
+
+    let mut demo_opts = opts.clone();
+    demo_opts.command = vec![
+        exe.into_os_string(),
+        OsString::from(DEMO_SENTINEL),
+        OsString::from("1"),
+    ];
+    let report = run_with_env(
+        &demo_opts,
+        &[
+            (DEMO_LOCK_ENV, lock_path.as_os_str()),
+            (DEMO_READY_ENV, ready_path.as_os_str()),
+        ],
+    )?;
+    Ok((report, demo_opts))
 }
 
 #[cfg(test)]

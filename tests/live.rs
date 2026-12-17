@@ -291,15 +291,22 @@ fn closed_stdio_orphan_really_holds_no_stream_and_is_left_alone_without_the_flag
         &["--json", "--", "sh", "-c", &script],
         &[("PIDFILE", &pidfile)],
     );
-    assert_eq!(out.status.code(), Some(64), "{}", stderr_text(&out));
+    let text = stderr_text(&out);
+    assert_eq!(out.status.code(), Some(64), "{text}");
     let json = report(&out);
     assert_eq!(number(&json, "leaked_live"), 1);
     assert_eq!(number(&json, "survivors"), 1);
     assert_eq!(field(leaks(&json), "terminated"), "false");
+    let pid = pid_from(&pidfile);
+    assert!(
+        text.contains(&format!(
+            "subreap: hint: rerun with --kill-orphans, or: kill {pid}"
+        )),
+        "missing actionable survivor hint:\n{text}"
+    );
     // Why a runner that waits for output to close never sees this process:
     // it holds no inherited stdio pipe or stream (fds 0/1/2 are closed, or
     // reopened to `/dev/null` by Rust-based `uutils` `sleep` on Ubuntu 26.04+).
-    let pid = pid_from(&pidfile);
     assert!(
         !gone(pid),
         "without --kill-orphans the survivor keeps running (parent was {subreap_pid})"
@@ -845,11 +852,15 @@ fn help_and_version_print_and_exit_0() {
     let out = command(&["--help"]).output().expect("run");
     assert_eq!(out.status.code(), Some(0));
     let help = String::from_utf8_lossy(&out.stdout);
+    assert!(help.contains("EXAMPLES"));
+    assert!(help.contains("subreap demo"));
     assert!(help.contains("EXIT CODES"));
     assert!(help.contains("--ignore-zombies"));
     assert!(help.contains("--show-args"));
     assert!(help.contains("--resources"));
     assert!(help.contains("--no-resources"));
+    assert!(help.contains("--include-inherited-fds"));
+    assert!(help.contains("--exit-mode"));
     assert!(help.contains("--cgroup-root"));
     assert!(help.contains("--html"));
     assert!(help.contains("--show-resources"));
@@ -1648,10 +1659,14 @@ fn html_leak_escapes_proc_bytes_and_respects_disclosure_flags() {
 from pathlib import Path
 import json, sys, re, xml.etree.ElementTree as ET
 page = Path(sys.argv[1]).read_text()
-svg, = re.findall(r'<svg.*?</svg>', page, re.S)
-root = ET.fromstring(svg)
-assert len(root.findall('.//{*}g')) == 2
-assert not root.findall('.//{*}script')
+svgs = [ET.fromstring(s) for s in re.findall(r'<svg.*?</svg>', page, re.S)]
+assert len(svgs) == 3, len(svgs)
+for s in svgs:
+    assert not s.findall('.//{*}script')
+mark = [s for s in svgs if s.attrib.get('aria-label') == 'thulite']
+assert len(mark) == 1 and mark[0].attrib.get('viewBox') == '0 0 544 142'
+tree, = [s for s in svgs if s.attrib.get('aria-label') == 'Observed processes']
+assert len(tree.findall('.//{*}g')) == 2
 obj = json.loads(Path(sys.argv[2]).read_text())
 assert obj['outcome'] == 'fail'
 assert obj['details']['leaks'][0]['comm'] == r'<script>' + '\n' + r'\xff\\xff'
@@ -1706,7 +1721,12 @@ procs = {p['pid']: p for p in autopsy['processes']}
 edges = [e for e in autopsy['edges'] if e['relation'] == 'pipe_write_blocked']
 assert [procs[e['to_pid']]['comm'] for e in edges] == ['sleep', 'bash']
 assert procs[edges[1]['to_pid']]['syscall'] == 'wait4'
-tree, graph = [ET.fromstring(s) for s in re.findall(r'<svg.*?</svg>', page, re.S)]
+svgs = [ET.fromstring(s) for s in re.findall(r'<svg.*?</svg>', page, re.S)]
+assert len(svgs) == 4, len(svgs)
+for s in svgs:
+    assert not s.findall('.//{*}script')
+tree, = [s for s in svgs if s.attrib.get('aria-label') == 'Observed processes']
+graph, = [s for s in svgs if s.attrib.get('aria-label') == 'Wait dependencies']
 assert {int(n.attrib['data-pid']) for n in tree.findall('.//{*}g')} == set(procs)
 rows = graph.findall('./{*}g[@class="pipe-dependency"]')
 assert len(rows) == 2
@@ -1834,4 +1854,285 @@ assert obj['complete'] is False and obj['outcome'] == 'fail'
     drop(kill);
     drop(remove);
     assert!(!path.exists(), "leftover test cgroup {}", path.display());
+}
+
+// ---- v0.2.0 upgrades: inherited FD subtraction, demo, exit-mode, examples, flock & FIFO ----
+
+#[test]
+fn inherited_supervisor_fds_are_subtracted_and_dev_null_stdio_is_distinguished() {
+    let dir = scratch("inherited-fds");
+    let decoy = dir.join("decoy-inherited.tmp");
+    fs::write(&decoy, "x").unwrap();
+
+    // Launch subreap from a python parent holding extra inherited FDs (a TCP
+    // socket + a regular file) with `pass_fds` so subreap inherits them >= 3.
+    let runner = r#"
+import os, socket, subprocess, sys
+bin_path, decoy_path, extra_flag = sys.argv[1], sys.argv[2], sys.argv[3]
+sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+sock.bind(("127.0.0.1", 0))
+sock.listen(1)
+f = open(decoy_path, "r")
+os.set_inheritable(sock.fileno(), True)
+os.set_inheritable(f.fileno(), True)
+cmd = [bin_path, "--json", "--kill-orphans"]
+if extra_flag:
+    cmd.append(extra_flag)
+cmd += ["--", "sh", "-c", "setsid sleep 10 </dev/null >/dev/null 2>&1 &"]
+res = subprocess.run(cmd, pass_fds=(sock.fileno(), f.fileno()), capture_output=True, text=True)
+sys.stderr.write(res.stderr)
+sys.exit(res.returncode)
+"#;
+
+    // Default: inherited socket + file are subtracted; `/dev/null` stdio is
+    // distinguished from closed stdio and does not inflate open_fds.
+    let out = Command::new("python3")
+        .args([
+            "-c",
+            runner,
+            env!("CARGO_BIN_EXE_subreap"),
+            decoy.to_str().unwrap(),
+            "",
+        ])
+        .output()
+        .expect("run wrapper");
+    assert_eq!(out.status.code(), Some(64), "{}", stderr_text(&out));
+    let (human, json) = split_report(&out);
+    assert!(
+        human.contains("stdio -> /dev/null") && !human.contains("closed stdio"),
+        "expected stdio -> /dev/null:\n{human}"
+    );
+    assert!(
+        human.contains("0 open FDs (+"),
+        "expected subtracted inherited FDs:\n{human}"
+    );
+    assert!(json.contains("\"stdio_closed\":false"), "{json}");
+    assert!(json.contains("\"stdio_dev_null\":true"), "{json}");
+    assert!(json.contains("\"open_fds\":0"), "{json}");
+    assert!(json.contains("\"open_sockets\":0"), "{json}");
+    assert!(json.contains("\"regular_files\":0"), "{json}");
+
+    // With `--include-inherited-fds`, inherited socket and regular file appear.
+    let out_inc = Command::new("python3")
+        .args([
+            "-c",
+            runner,
+            env!("CARGO_BIN_EXE_subreap"),
+            decoy.to_str().unwrap(),
+            "--include-inherited-fds",
+        ])
+        .output()
+        .expect("run wrapper with --include-inherited-fds");
+    assert_eq!(out_inc.status.code(), Some(64), "{}", stderr_text(&out_inc));
+    let (_human_inc, json_inc) = split_report(&out_inc);
+    assert!(json_inc.contains("\"inherited_fds\":0"), "{json_inc}");
+    assert!(
+        !json_inc.contains("\"open_sockets\":0"),
+        "expected inherited socket counted when --include-inherited-fds is set: {json_inc}"
+    );
+}
+
+#[test]
+fn subreap_demo_catches_and_cleans_up_closed_stdio_orphan_and_writes_html() {
+    let dir = scratch("demo");
+    let html = dir.join("demo-leak.html");
+    let (out, _) = run(&["demo", "--html", html.to_str().unwrap()], &[]);
+    let text = stderr_text(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains("LEAK: command exited 0"), "{text}");
+    assert!(text.contains("comm demo-worker"), "{text}");
+    assert!(text.contains("closed stdio"), "{text}");
+    assert!(text.contains("listening 127.0.0.1:"), "{text}");
+    assert!(text.contains("1 flock"), "{text}");
+    assert!(text.contains("0 still running"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "demo wrote interactive report to {}",
+            html.display()
+        )),
+        "{text}"
+    );
+    let page = fs::read_to_string(&html).expect("demo html");
+    assert!(page.contains(r#"viewBox="0 0 544 142""#));
+    assert!(page.contains(r##"fill="#ff2e88""##));
+    assert!(page.contains("demo-worker"));
+    check_files(
+        r"
+from pathlib import Path
+import sys, re, xml.etree.ElementTree as ET
+page = Path(sys.argv[1]).read_text()
+svgs = [ET.fromstring(s) for s in re.findall(r'<svg.*?</svg>', page, re.S)]
+assert len(svgs) == 3
+for s in svgs:
+    assert not s.findall('.//{*}script')
+",
+        &[&html],
+    );
+}
+
+#[test]
+fn exit_mode_thulite_maps_leak_timeout_and_failure_to_1() {
+    let (clean, _) = run(&["--exit-mode", "thulite", "--", "true"], &[]);
+    assert_eq!(clean.status.code(), Some(0));
+
+    let (fail, _) = run(&["--exit-mode", "thulite", "--", "sh", "-c", "exit 7"], &[]);
+    assert_eq!(fail.status.code(), Some(1));
+
+    let (leak, _) = run(
+        &[
+            "--exit-mode",
+            "thulite",
+            "--kill-orphans",
+            "--json",
+            "--",
+            "sh",
+            "-c",
+            "sleep 10 </dev/null >/dev/null 2>&1 &",
+        ],
+        &[],
+    );
+    assert_eq!(leak.status.code(), Some(1), "{}", stderr_text(&leak));
+    assert_eq!(field(&report(&leak), "exit_code"), "1");
+
+    let (timeout, _) = run(
+        &[
+            "--exit-mode=thulite",
+            "--timeout-ms=200",
+            "--kill-wait-ms=100",
+            "--",
+            "sleep",
+            "10",
+        ],
+        &[],
+    );
+    assert_eq!(timeout.status.code(), Some(1), "{}", stderr_text(&timeout));
+
+    let bad = command(&["--exit-mode", "bogus", "--", "true"])
+        .output()
+        .expect("run");
+    assert_eq!(bad.status.code(), Some(2));
+}
+
+#[test]
+fn examples_pipe_deadlock_diagnoses_pipe_mutual_deadlock_with_curved_html_cycle() {
+    let dir = scratch("example-pipe");
+    let html = dir.join("deadlock.html");
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/pipe_deadlock.py");
+    let (out, _) = run(
+        &[
+            "--json",
+            "--timeout-ms",
+            "1000",
+            "--kill-orphans",
+            "--kill-wait-ms",
+            "150",
+            "--html",
+            html.to_str().unwrap(),
+            "--",
+            "python3",
+            example.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(65), "{}", stderr_text(&out));
+    let (human, json) = split_report(&out);
+    assert_valid_json(&json);
+    assert!(
+        human.contains("DEADLOCK AUTOPSY (pipe_mutual_deadlock)"),
+        "{human}"
+    );
+    assert_eq!(number(&json, "survivors"), 0);
+    let page = fs::read_to_string(&html).expect("deadlock html");
+    assert!(page.contains("pipe_mutual_deadlock"));
+    assert!(page.contains("MUTUAL DEADLOCK"));
+    assert!(page.contains("use communicate() or a separate reader thread"));
+    assert!(page.contains(r#"class="node root timeout""#));
+    check_files(
+        r"
+from pathlib import Path
+import sys, re, xml.etree.ElementTree as ET
+page = Path(sys.argv[1]).read_text()
+svgs = [ET.fromstring(s) for s in re.findall(r'<svg.*?</svg>', page, re.S)]
+assert len(svgs) == 4
+graph, = [s for s in svgs if s.attrib.get('aria-label') == 'Wait dependencies']
+paths = [p.attrib.get('d', '') for p in graph.findall('.//{*}path')]
+assert any('C' in d for d in paths), paths
+",
+        &[&html],
+    );
+}
+
+#[test]
+fn examples_flock_contention_diagnoses_lock_contention_and_marks_sleep_as_sleeping() {
+    let dir = scratch("example-flock");
+    let html = dir.join("lock.html");
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/flock_contention.sh");
+    let (out, _) = run(
+        &[
+            "--json",
+            "--timeout-ms",
+            "800",
+            "--kill-orphans",
+            "--kill-wait-ms",
+            "150",
+            "--html",
+            html.to_str().unwrap(),
+            "--",
+            "sh",
+            example.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(65), "{}", stderr_text(&out));
+    let (human, json) = split_report(&out);
+    assert_valid_json(&json);
+    assert!(
+        human.contains("DEADLOCK AUTOPSY (lock_contention)"),
+        "expected lock_contention:\n{human}"
+    );
+    assert!(human.contains("blocked on flock held by pid"), "{human}");
+    assert!(
+        human.contains("sleeping pid "),
+        "expected sleep timer labeled sleeping, not blocked:\n{human}"
+    );
+    assert!(json.contains("\"kind\":\"lock_contention\""), "{json}");
+    assert!(json.contains("\"relation\":\"lock_wait\""), "{json}");
+    assert_eq!(number(&json, "survivors"), 0);
+    let page = fs::read_to_string(&html).expect("lock html");
+    assert!(page.contains("lock_contention"));
+    assert!(page.contains("lock-dependency"));
+    assert!(page.contains(r#"class="node sleeping""#));
+}
+
+#[test]
+fn fifo_open_with_no_peer_diagnoses_fifo_open_stall() {
+    let dir = scratch("fifo-stall");
+    let fifo = dir.join("pipe.fifo");
+    let status = Command::new("mkfifo").arg(&fifo).status().expect("mkfifo");
+    assert!(status.success());
+    let script = format!("exec cat < '{}'", fifo.display());
+    let (out, _) = run(
+        &[
+            "--json",
+            "--timeout-ms",
+            "400",
+            "--kill-wait-ms",
+            "150",
+            "--",
+            "sh",
+            "-c",
+            &script,
+        ],
+        &[],
+    );
+    assert_eq!(out.status.code(), Some(65), "{}", stderr_text(&out));
+    let (human, json) = split_report(&out);
+    assert_valid_json(&json);
+    assert!(
+        human.contains("DEADLOCK AUTOPSY (fifo_open_stall)"),
+        "expected fifo_open_stall:\n{human}"
+    );
+    assert!(human.contains("FIFO open with no peer"), "{human}");
+    assert!(json.contains("\"kind\":\"fifo_open_stall\""), "{json}");
+    assert_eq!(number(&json, "survivors"), 0);
 }

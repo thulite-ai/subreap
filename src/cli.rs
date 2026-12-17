@@ -4,10 +4,17 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 pub(crate) const HELP: &str = "\
-subreap: run a command as a Linux subreaper and fail it when it leaves a process behind
+subreap: catch leaked processes — even double-forked closed-stdio orphans — and
+diagnose pipe or flock deadlocks on Linux (PR_SET_CHILD_SUBREAPER + /proc).
 
 USAGE
     subreap [options] -- <cmd> [args...]
+    subreap demo [--html <FILE>]
+
+EXAMPLES
+    subreap demo                                               # run self-contained orphan demo -> leak.html
+    subreap --kill-orphans --timeline -- cargo nextest run     # fail & clean up leaked test workers
+    subreap --timeout-ms 1000 --html out.html -- ./my-test     # timeout deadlock autopsy + SVG report
 
 OPTIONS
     --grace-ms <N>       wait up to N ms after the command exits for its
@@ -21,7 +28,7 @@ OPTIONS
                          still fail the run
     --timeout-ms <N>     wall-clock limit for the command; on expiry a deadlock
                          autopsy runs, bounded tree cleanup is attempted, and
-                         the exit code is 65
+                         the exit code is 65 (or 1 with --exit-mode thulite)
     --tiny-pipe          give the command pipes (not your terminal) for stdout
                          and stderr, shrunk to the smallest size the kernel
                          allows (one page, 4096 bytes), drained concurrently
@@ -33,14 +40,19 @@ OPTIONS
     --no-resources       disable resource inspection and raw path reporting
     --show-resources     enable inspection and opt into raw file, lock and
                          device paths (hidden by default)
-    --deadlock-autopsy   inspect blocked syscalls, wchan and pipe inodes right
-                         before cleanup on --timeout-ms (automatic on timeout)
+    --include-inherited-fds
+                         do not subtract FDs (>= 3) already open in subreap at
+                         startup when counting survivor descriptors
+    --deadlock-autopsy   inspect blocked syscalls, wchan, pipes and /proc/locks
+                         right before cleanup on --timeout-ms (automatic)
     --timeline           print monotonic (+  14 ms) supervisor-observed
                          lifecycle transitions (not exhaustive fork tracing)
     --cgroup <MODE>      delegated cgroup v2 containment: off (default), auto,
                          or require (exits 2 if delegation is unavailable)
     --cgroup-root <DIR>  use this delegated cgroup v2 directory instead of the
                          current leaf (implies require unless mode specified)
+    --exit-mode <MODE>   exit code mapping: compat (default: 0/64/65/cmd code)
+                         or thulite (0 clean, 1 leak/timeout/cmd fail, 2 setup)
     --html <FILE>        write an interactive offline SVG process tree and
                          timeout wait graph to FILE
     --json               print the report as one JSON line, last on stderr
@@ -55,7 +67,7 @@ OPTIONS
     -h, --help           print this help
     -V, --version        print the version
 
-EXIT CODES
+EXIT CODES (--exit-mode compat, default)
     0    the command exited 0 and left no live or zombie descendant
          (no live one, with --ignore-zombies)
     1-63, 66-255
@@ -67,7 +79,27 @@ EXIT CODES
     2    bad command line, or subreap could not set itself up (including
          --cgroup require without delegation, or unwritable output file)
 
+EXIT CODES (--exit-mode thulite)
+    0    clean pass   1    leak, timeout, or command failure   2    setup error
+
 Linux only (x86-64 and 64-bit Arm).";
+
+/// Exit-code convention returned by `subreap`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ExitMode {
+    #[default]
+    Compat,
+    Thulite,
+}
+
+impl ExitMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            ExitMode::Compat => "compat",
+            ExitMode::Thulite => "thulite",
+        }
+    }
+}
 
 /// Whether to place the command in an ephemeral delegated cgroup v2 subtree.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -104,21 +136,24 @@ pub(crate) struct Options {
     pub(crate) pipe_delay_ms: u64,
     pub(crate) resources: bool,
     pub(crate) show_resources: bool,
+    pub(crate) include_inherited_fds: bool,
     pub(crate) deadlock_autopsy: bool,
     pub(crate) timeline: bool,
     pub(crate) cgroup: CgroupMode,
     pub(crate) cgroup_root: Option<PathBuf>,
+    pub(crate) exit_mode: ExitMode,
     pub(crate) html_path: Option<PathBuf>,
     pub(crate) json: bool,
     pub(crate) report_path: Option<PathBuf>,
     pub(crate) evidence_path: Option<PathBuf>,
     pub(crate) show_args: bool,
     pub(crate) quiet: bool,
+    pub(crate) demo_label: Option<String>,
     pub(crate) command: Vec<OsString>,
 }
 
 impl Options {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Options {
             grace_ms: 0,
             kill_orphans: false,
@@ -129,16 +164,19 @@ impl Options {
             pipe_delay_ms: 0,
             resources: true,
             show_resources: false,
+            include_inherited_fds: false,
             deadlock_autopsy: true,
             timeline: false,
             cgroup: CgroupMode::Off,
             cgroup_root: None,
+            exit_mode: ExitMode::Compat,
             html_path: None,
             json: false,
             report_path: None,
             evidence_path: None,
             show_args: false,
             quiet: false,
+            demo_label: None,
             command: Vec::new(),
         }
     }
@@ -147,6 +185,7 @@ impl Options {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Parsed {
     Run(Options),
+    Demo(Options),
     Help,
     Version,
 }
@@ -156,6 +195,7 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, 
     let mut opts = Options::new();
     let mut args = args.into_iter();
     let mut explicit_mode = false;
+    let mut is_demo = false;
     while let Some(arg) = args.next() {
         let Some(text) = arg.to_str() else {
             return Err(String::from(
@@ -163,6 +203,11 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, 
             ));
         };
         if text == "--" {
+            if is_demo {
+                return Err(String::from(
+                    "demo takes no command; usage: subreap demo [--html <FILE>]",
+                ));
+            }
             opts.command = args.collect();
             break;
         }
@@ -170,70 +215,16 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, 
             Some((n, v)) if n.starts_with("--") => (n, Some(v.to_owned())),
             _ => (text, None),
         };
-        match name {
-            "-h" | "--help" => {
-                no_value(name, inline.as_deref())?;
-                return Ok(Parsed::Help);
-            }
-            "-V" | "--version" => {
-                no_value(name, inline.as_deref())?;
-                return Ok(Parsed::Version);
-            }
-            "--kill-orphans" => flag(name, inline.as_deref(), &mut opts.kill_orphans)?,
-            "--ignore-zombies" => flag(name, inline.as_deref(), &mut opts.ignore_zombies)?,
-            "--tiny-pipe" => flag(name, inline.as_deref(), &mut opts.tiny_pipe)?,
-            "--resources" => flag(name, inline.as_deref(), &mut opts.resources)?,
-            "--no-resources" => {
-                no_value(name, inline.as_deref())?;
-                opts.resources = false;
-                opts.show_resources = false;
-            }
-            "--show-resources" => {
-                flag(name, inline.as_deref(), &mut opts.show_resources)?;
-                opts.resources = true;
-            }
-            "--deadlock-autopsy" => flag(name, inline.as_deref(), &mut opts.deadlock_autopsy)?,
-            "--timeline" => flag(name, inline.as_deref(), &mut opts.timeline)?,
-            "--json" => flag(name, inline.as_deref(), &mut opts.json)?,
-            "--show-args" => flag(name, inline.as_deref(), &mut opts.show_args)?,
-            "--quiet" => flag(name, inline.as_deref(), &mut opts.quiet)?,
-            "--grace-ms" => opts.grace_ms = number(name, &value(name, inline, &mut args)?)?,
-            "--kill-wait-ms" => opts.kill_wait_ms = number(name, &value(name, inline, &mut args)?)?,
-            "--pipe-delay-ms" => {
-                opts.pipe_delay_ms = number(name, &value(name, inline, &mut args)?)?;
-                opts.tiny_pipe = true;
-            }
-            "--timeout-ms" => {
-                let ms = number(name, &value(name, inline, &mut args)?)?;
-                if ms == 0 {
-                    return Err(String::from("--timeout-ms must be at least 1"));
-                }
-                opts.timeout_ms = Some(ms);
-            }
-            "--cgroup" => {
-                explicit_mode = true;
-                let mode = string_value(name, inline, &mut args)?;
-                opts.cgroup = match mode.as_str() {
-                    "off" => CgroupMode::Off,
-                    "auto" => CgroupMode::Auto,
-                    "require" => CgroupMode::Require,
-                    _ => {
-                        return Err(format!(
-                            "--cgroup must be one of `off`, `auto`, or `require`, got `{mode}`"
-                        ));
-                    }
-                };
-            }
-            "--cgroup-root" => opts.cgroup_root = Some(path_value(name, inline, &mut args)?),
-            "--html" => opts.html_path = Some(path_value(name, inline, &mut args)?),
-            "--report" => opts.report_path = Some(path_value(name, inline, &mut args)?),
-            "--evidence" => opts.evidence_path = Some(path_value(name, inline, &mut args)?),
-            other if other.starts_with('-') => return Err(format!("unknown option `{other}`")),
-            _ => {
-                return Err(format!(
-                    "unexpected argument `{text}`; put `--` before the command"
-                ));
-            }
+        if let Some(early) = parse_option(
+            name,
+            text,
+            inline,
+            &mut args,
+            &mut opts,
+            &mut explicit_mode,
+            &mut is_demo,
+        )? {
+            return Ok(early);
         }
     }
     if opts.cgroup_root.is_some() {
@@ -243,12 +234,121 @@ pub(crate) fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Parsed, 
             return Err("--cgroup-root conflicts with --cgroup off".into());
         }
     }
+    if is_demo {
+        opts.kill_orphans = true;
+        opts.timeline = true;
+        opts.demo_label = Some(String::from("demo-suite"));
+        if opts.html_path.is_none() {
+            opts.html_path = Some(PathBuf::from("leak.html"));
+        }
+        return Ok(Parsed::Demo(opts));
+    }
     if opts.command.is_empty() {
         return Err(String::from(
             "no command given; usage: subreap [options] -- <cmd> [args...]",
         ));
     }
     Ok(Parsed::Run(opts))
+}
+
+fn parse_option(
+    name: &str,
+    raw: &str,
+    inline: Option<String>,
+    args: &mut impl Iterator<Item = OsString>,
+    opts: &mut Options,
+    explicit_mode: &mut bool,
+    is_demo: &mut bool,
+) -> Result<Option<Parsed>, String> {
+    match name {
+        "-h" | "--help" => {
+            no_value(name, inline.as_deref())?;
+            return Ok(Some(Parsed::Help));
+        }
+        "-V" | "--version" => {
+            no_value(name, inline.as_deref())?;
+            return Ok(Some(Parsed::Version));
+        }
+        "--kill-orphans" => flag(name, inline.as_deref(), &mut opts.kill_orphans)?,
+        "--ignore-zombies" => flag(name, inline.as_deref(), &mut opts.ignore_zombies)?,
+        "--tiny-pipe" => flag(name, inline.as_deref(), &mut opts.tiny_pipe)?,
+        "--resources" => flag(name, inline.as_deref(), &mut opts.resources)?,
+        "--no-resources" => {
+            no_value(name, inline.as_deref())?;
+            opts.resources = false;
+            opts.show_resources = false;
+        }
+        "--show-resources" => {
+            flag(name, inline.as_deref(), &mut opts.show_resources)?;
+            opts.resources = true;
+        }
+        "--include-inherited-fds" => {
+            flag(name, inline.as_deref(), &mut opts.include_inherited_fds)?;
+        }
+        "--deadlock-autopsy" => flag(name, inline.as_deref(), &mut opts.deadlock_autopsy)?,
+        "--timeline" => flag(name, inline.as_deref(), &mut opts.timeline)?,
+        "--json" => flag(name, inline.as_deref(), &mut opts.json)?,
+        "--show-args" => flag(name, inline.as_deref(), &mut opts.show_args)?,
+        "--quiet" => flag(name, inline.as_deref(), &mut opts.quiet)?,
+        "--grace-ms" => opts.grace_ms = number(name, &value(name, inline, args)?)?,
+        "--kill-wait-ms" => opts.kill_wait_ms = number(name, &value(name, inline, args)?)?,
+        "--pipe-delay-ms" => {
+            opts.pipe_delay_ms = number(name, &value(name, inline, args)?)?;
+            opts.tiny_pipe = true;
+        }
+        "--timeout-ms" => {
+            let ms = number(name, &value(name, inline, args)?)?;
+            if ms == 0 {
+                return Err(String::from("--timeout-ms must be at least 1"));
+            }
+            opts.timeout_ms = Some(ms);
+        }
+        "--cgroup" => {
+            *explicit_mode = true;
+            opts.cgroup = parse_cgroup_mode(&string_value(name, inline, args)?)?;
+        }
+        "--exit-mode" => {
+            opts.exit_mode = parse_exit_mode(&string_value(name, inline, args)?)?;
+        }
+        "--cgroup-root" => opts.cgroup_root = Some(path_value(name, inline, args)?),
+        "--html" => opts.html_path = Some(path_value(name, inline, args)?),
+        "--report" => opts.report_path = Some(path_value(name, inline, args)?),
+        "--evidence" => opts.evidence_path = Some(path_value(name, inline, args)?),
+        other if other.starts_with('-') => return Err(format!("unknown option `{other}`")),
+        "demo" if !*is_demo => *is_demo = true,
+        _ => {
+            if *is_demo {
+                return Err(format!(
+                    "unexpected argument `{raw}`; usage: subreap demo [--html <FILE>]"
+                ));
+            }
+            return Err(format!(
+                "unexpected argument `{raw}`; put `--` before the command"
+            ));
+        }
+    }
+    Ok(None)
+}
+
+fn parse_cgroup_mode(mode: &str) -> Result<CgroupMode, String> {
+    match mode {
+        "off" => Ok(CgroupMode::Off),
+        "auto" => Ok(CgroupMode::Auto),
+        "require" => Ok(CgroupMode::Require),
+        _ => Err(format!(
+            "--cgroup must be one of `off`, `auto`, or `require`, got `{mode}`"
+        )),
+    }
+}
+
+fn parse_exit_mode(mode: &str) -> Result<ExitMode, String> {
+    match mode {
+        "compat" => Ok(ExitMode::Compat),
+        "thulite" => Ok(ExitMode::Thulite),
+        _ => Err(format!(
+            "--exit-mode must be `compat` or `thulite`, got `{mode}`"
+        )),
+    }
 }
 
 fn no_value(name: &str, inline: Option<&str>) -> Result<(), String> {
@@ -499,5 +599,46 @@ mod tests {
     fn help_and_version_win() {
         assert_eq!(parse_strs(&["--help"]), Ok(Parsed::Help));
         assert_eq!(parse_strs(&["-V"]), Ok(Parsed::Version));
+    }
+
+    #[test]
+    fn demo_subcommand_and_new_v02_flags_parse() {
+        let Parsed::Demo(demo) = parse_strs(&["demo"]).unwrap() else {
+            panic!("expected Parsed::Demo");
+        };
+        assert!(demo.kill_orphans);
+        assert!(demo.timeline);
+        assert_eq!(demo.html_path, Some(PathBuf::from("leak.html")));
+        assert_eq!(demo.demo_label.as_deref(), Some("demo-suite"));
+
+        let Parsed::Demo(custom) = parse_strs(&["demo", "--html", "custom.html"]).unwrap() else {
+            panic!("expected Parsed::Demo");
+        };
+        assert_eq!(custom.html_path, Some(PathBuf::from("custom.html")));
+
+        assert!(parse_strs(&["demo", "extra"]).is_err());
+        assert!(parse_strs(&["demo", "--", "true"]).is_err());
+        // `demo` after `--` is a regular command name, not the demo subcommand.
+        assert_eq!(run(&["--", "demo"]).command, vec![OsString::from("demo")]);
+
+        let thulite = run(&[
+            "--exit-mode",
+            "thulite",
+            "--include-inherited-fds",
+            "--",
+            "true",
+        ]);
+        assert_eq!(thulite.exit_mode, ExitMode::Thulite);
+        assert!(thulite.include_inherited_fds);
+        assert_eq!(
+            run(&["--exit-mode=compat", "--", "true"]).exit_mode,
+            ExitMode::Compat
+        );
+        assert!(parse_strs(&["--exit-mode", "bogus", "--", "true"]).is_err());
+        assert!(
+            parse_strs(&["--include-inherited-fds=1", "--", "true"])
+                .unwrap_err()
+                .ends_with("takes no value")
+        );
     }
 }

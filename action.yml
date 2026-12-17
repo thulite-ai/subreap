@@ -1,5 +1,5 @@
 name: subreap
-description: Run a Linux command as a subreaper to catch leaked descendants (including closed-stdio orphans), inspect held resources, and diagnose pipe/wait deadlocks on timeout.
+description: Run a Linux command as a subreaper to catch leaked descendants (including closed-stdio orphans), inspect held resources, and diagnose pipe or flock deadlocks on timeout.
 author: Thulite Technologies
 
 inputs:
@@ -42,6 +42,14 @@ inputs:
     description: Delegated cgroup v2 containment mode (off, auto, or require).
     required: false
     default: 'off'
+  exit-mode:
+    description: Exit-code convention (`compat` for 0/64/65/command code, or `thulite` for 0 clean / 1 fail / 2 setup).
+    required: false
+    default: 'compat'
+  html-path:
+    description: Optional file path for an offline interactive SVG process tree and wait graph.
+    required: false
+    default: ''
   report-path:
     description: Optional file path for clean versioned JSON report (schema_version 2).
     required: false
@@ -58,6 +66,10 @@ inputs:
     description: Include raw open file, lock, and device paths in reports.
     required: false
     default: 'false'
+  include-inherited-fds:
+    description: Include FDs (>= 3) already open in subreap at startup when auditing survivors.
+    required: false
+    default: 'false'
   quiet:
     description: Suppress subreap output on a clean exit-0 run.
     required: false
@@ -65,8 +77,11 @@ inputs:
 
 outputs:
   exit-code:
-    description: Exit code returned by subreap (0 clean, 64 leak, 65 timeout, 2 setup failure, or wrapped command code).
+    description: Exit code returned by subreap (compat or thulite convention according to exit-mode).
     value: ${{ steps.run.outputs.exit-code }}
+  html-path:
+    description: Path to the written interactive HTML report, if requested.
+    value: ${{ steps.run.outputs.html-path }}
   report-path:
     description: Path to the written schema_version 2 report file, if requested.
     value: ${{ steps.run.outputs.report-path }}
@@ -77,16 +92,51 @@ outputs:
 runs:
   using: composite
   steps:
-    - name: Build subreap (zero external crates)
+    - id: install
+      name: Fetch verified prebuilt subreap (or build offline)
       shell: bash
       run: |
         set -euo pipefail
-        cargo build --manifest-path "$GITHUB_ACTION_PATH/Cargo.toml" --release --locked --offline
+        repo="${GITHUB_ACTION_REPOSITORY:-thulite-ai/subreap}"
+        ref="${GITHUB_ACTION_REF:-}"
+        target=""
+        case "$(uname -m)" in
+          x86_64) target="x86_64-unknown-linux-gnu" ;;
+          aarch64|arm64) target="aarch64-unknown-linux-gnu" ;;
+        esac
+
+        bin=""
+        if [ -n "$target" ] && [[ "$ref" == v* ]]; then
+          archive="subreap-${ref}-${target}"
+          tarball="${archive}.tar.gz"
+          base="https://github.com/${repo}/releases/download/${ref}"
+          stage="${RUNNER_TEMP:-/tmp}/subreap-${ref}-${target}"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          if curl -fsSL --proto '=https' --tlsv1.2 -o "$stage/SHA256SUMS" "${base}/SHA256SUMS" \
+            && curl -fsSL --proto '=https' --tlsv1.2 -o "$stage/${tarball}" "${base}/${tarball}" \
+            && (cd "$stage" && grep -E "^[0-9a-f]{64}  ${tarball}$" SHA256SUMS > expected.sha256 && sha256sum -c expected.sha256) \
+            && tar -xzf "$stage/${tarball}" -C "$stage" \
+            && [ -x "$stage/${archive}/subreap" ]; then
+            bin="$stage/${archive}/subreap"
+            echo "Installed SHA256SUMS-verified prebuilt ${tarball}"
+          else
+            echo "::notice title=subreap::Prebuilt release ${tarball} unavailable or unverified; falling back to offline cargo build."
+          fi
+        fi
+
+        if [ -z "$bin" ]; then
+          cargo build --manifest-path "$GITHUB_ACTION_PATH/Cargo.toml" --release --locked --offline
+          bin="$GITHUB_ACTION_PATH/target/release/subreap"
+        fi
+
+        echo "bin=$bin" >> "$GITHUB_OUTPUT"
 
     - id: run
       name: Run command under subreap
       shell: bash
       env:
+        SUBREAP_BIN: ${{ steps.install.outputs.bin }}
         SUBREAP_CMD: ${{ inputs.command }}
         SUBREAP_GRACE_MS: ${{ inputs.grace-ms }}
         SUBREAP_KILL_ORPHANS: ${{ inputs.kill-orphans }}
@@ -97,10 +147,13 @@ runs:
         SUBREAP_PIPE_DELAY_MS: ${{ inputs.pipe-delay-ms }}
         SUBREAP_TIMELINE: ${{ inputs.timeline }}
         SUBREAP_CGROUP: ${{ inputs.cgroup }}
+        SUBREAP_EXIT_MODE: ${{ inputs.exit-mode }}
+        SUBREAP_HTML_PATH: ${{ inputs.html-path }}
         SUBREAP_REPORT_PATH: ${{ inputs.report-path }}
         SUBREAP_EVIDENCE_PATH: ${{ inputs.evidence-path }}
         SUBREAP_SHOW_ARGS: ${{ inputs.show-args }}
         SUBREAP_SHOW_RESOURCES: ${{ inputs.show-resources }}
+        SUBREAP_INCLUDE_INHERITED_FDS: ${{ inputs.include-inherited-fds }}
         SUBREAP_QUIET: ${{ inputs.quiet }}
       run: |
         set -uo pipefail
@@ -132,6 +185,12 @@ runs:
         if [ -n "$SUBREAP_CGROUP" ] && [ "$SUBREAP_CGROUP" != "off" ]; then
           args+=(--cgroup "$SUBREAP_CGROUP")
         fi
+        if [ -n "$SUBREAP_EXIT_MODE" ] && [ "$SUBREAP_EXIT_MODE" != "compat" ]; then
+          args+=(--exit-mode "$SUBREAP_EXIT_MODE")
+        fi
+        if [ -n "$SUBREAP_HTML_PATH" ]; then
+          args+=(--html "$SUBREAP_HTML_PATH")
+        fi
         if [ -n "$SUBREAP_REPORT_PATH" ]; then
           args+=(--report "$SUBREAP_REPORT_PATH")
         fi
@@ -144,17 +203,38 @@ runs:
         if [ "$SUBREAP_SHOW_RESOURCES" = "true" ]; then
           args+=(--show-resources)
         fi
+        if [ "$SUBREAP_INCLUDE_INHERITED_FDS" = "true" ]; then
+          args+=(--include-inherited-fds)
+        fi
         if [ "$SUBREAP_QUIET" = "true" ]; then
           args+=(--quiet)
         fi
 
         set +e
-        "$GITHUB_ACTION_PATH/target/release/subreap" "${args[@]}" -- sh -c "$SUBREAP_CMD"
+        "$SUBREAP_BIN" "${args[@]}" -- sh -c "$SUBREAP_CMD"
         code=$?
         set -e
 
+        if [ "$code" -ne 0 ]; then
+          if [ "$SUBREAP_EXIT_MODE" = "thulite" ]; then
+            case "$code" in
+              1) echo "::error title=subreap::Supervised command failed, leaked descendants, or timed out (exit 1)." ;;
+              2) echo "::error title=subreap setup::subreap failed to set up supervision or write outputs (exit 2)." ;;
+              *) echo "::error title=subreap::subreap exited with code ${code}." ;;
+            esac
+          else
+            case "$code" in
+              64) echo "::error title=subreap leak::Command exited 0 but left leaked descendant process(es) (exit 64)." ;;
+              65) echo "::error title=subreap timeout::Command exceeded timeout-ms; deadlock autopsy and bounded cleanup ran (exit 65)." ;;
+              2) echo "::error title=subreap setup::subreap failed to set up supervision or write outputs (exit 2)." ;;
+              *) echo "::error title=subreap::Supervised command exited with code ${code}." ;;
+            esac
+          fi
+        fi
+
         {
           echo "exit-code=$code"
+          echo "html-path=$SUBREAP_HTML_PATH"
           echo "report-path=$SUBREAP_REPORT_PATH"
           echo "evidence-path=$SUBREAP_EVIDENCE_PATH"
         } >> "$GITHUB_OUTPUT"

@@ -3,8 +3,16 @@
 Run any command as a Linux subreaper (`PR_SET_CHILD_SUBREAPER`) and fail it
 when it leaves a process behind — even one that double-forked, called `setsid`,
 and closed stdin, stdout, and stderr. See advisory test names for live
-leftovers, inspect held ports, locks and RSS before cleanup, and run a
+leftovers, inspect held ports, locks and RSS before cleanup (subtracting
+inherited supervisor FDs by default), and run a pipe, `flock`, or FIFO
 deadlock autopsy on timeout.
+
+### Try it in one command
+
+```sh
+subreap demo                 # spawns a double-forked closed-stdio orphan with a TCP port + flock, cleans up, writes leak.html
+subreap demo --html out.html # write the offline Thulite Vein SVG report to a custom path
+```
 
 ### Catching a closed-stdio orphan and inspecting its resources
 
@@ -31,43 +39,71 @@ advisory only. It comes from the surviving process's own
 ### Deadlock autopsy on `--timeout-ms` and `--pipe-delay-ms`
 
 ```console
-$ subreap --pipe-delay-ms 200 --timeout-ms 400 --kill-wait-ms 200 -- ./pipe-deadlock-test
-subreap: TIMEOUT: the command did not finish within the limit (400 ms); killed 2 process(es), reaped 2, 0 survivor(s) still running; 449 ms
-subreap: DEADLOCK AUTOPSY (pipe_wait_cycle): pid 3362483 (python3) blocked in write on pipe:[172927693] (read end held by pid 3362438 (python3)); pid 3362438 (python3) blocked in wait4 waiting on pid 3362483 (python3)
-subreap:   blocked pid 3362438 ppid 3362391 comm python3 state S syscall wait4 wchan do_wait holds_read=pipe:[172927693]
-subreap:   blocked pid 3362483 ppid 3362438 comm python3 state S syscall write(fd=4) wchan anon_pipe_write blocked=pipe:[172927693]
+$ subreap --timeout-ms 1000 --kill-orphans --html deadlock.html -- python3 examples/pipe_deadlock.py
+subreap: TIMEOUT: the command did not finish within the limit (1000 ms); killed 2 process(es), reaped 2, 0 survivor(s) still running; 1023 ms
+subreap: DEADLOCK AUTOPSY (pipe_mutual_deadlock): pid 3997508 (python3) blocked in write on pipe:[191622754] (read end held by pid 3997524 (cat)); pid 3997524 (cat) blocked in splice on pipe:[191622755] (read end held by pid 3997508 (python3))
+subreap:   blocked pid 3997508 ppid 3997497 comm python3 state S syscall write(fd=4) wchan anon_pipe_write blocked=pipe:[191622754] holds_read=pipe:[191622755]
+subreap:   blocked pid 3997524 ppid 3997508 comm cat state S syscall splice(fd=1) wchan pipe_wait_writable blocked=pipe:[191622755] holds_read=pipe:[191622754]
+$ echo $?
+65
+```
+
+```console
+$ subreap --timeout-ms 800 --kill-orphans --html lock.html -- sh examples/flock_contention.sh
+subreap: TIMEOUT: the command did not finish within the limit (800 ms); killed 4 process(es), reaped 2, 0 survivor(s) still running; 835 ms
+subreap: DEADLOCK AUTOPSY (lock_contention): pid 3999240 (flock) blocked on flock held by pid 3999085 (flock)
+subreap:   blocked pid 3999079 ppid 3999073 comm sh state S syscall wait4 wchan do_wait
+subreap:   blocked pid 3999085 ppid 3999079 comm flock state S syscall wait4 wchan do_wait
+subreap:   sleeping pid 3999087 ppid 3999085 comm sleep state S syscall clock_nanosleep wchan hrtimer_nanosleep
+subreap:   blocked pid 3999240 ppid 3999079 comm flock state S syscall flock(fd=3) wchan locks_lock_inode_wait
 $ echo $?
 65
 ```
 
 Right before bounded cleanup on timeout, `subreap` snapshots
-`/proc/<pid>/syscall`, `/proc/<pid>/wchan`, `/proc/<pid>/stat`, and pipe
-descriptors (`/proc/<pid>/fd` + `fdinfo`) for every live descendant to pinpoint
-pipe-write/read + `wait4`/`waitid` wait cycles and `--pipe-delay-ms` pipe
-stalls. For `pipe_stall` the summary and graph list all observed peer
-holders, with non-waiting leaves first. An inherited descriptor alone does
-not establish which process intended to use it.
+`/proc/<pid>/syscall`, `/proc/<pid>/wchan`, `/proc/<pid>/stat`, pipe
+descriptors (`/proc/<pid>/fd` + `fdinfo`, excluding inherited supervisor pipes),
+and `/proc/locks` for every live descendant. On both `x86_64` and `aarch64`, it
+decodes `read`, `write`, `readv`, `writev`, `splice`, `vmsplice`, `tee`,
+`sendfile`, `copy_file_range`, `flock`, `fcntl`, `openat`, `wait4`, `waitid`,
+`accept4`, `connect`, `recvfrom`, `poll`, `ppoll`, `select`, `pselect6`,
+`epoll_wait`, `epoll_pwait`, `epoll_pwait2`, `io_uring_enter`, `futex`,
+`nanosleep`, and `clock_nanosleep` to diagnose:
 
-### Interactive process tree
+- `pipe_mutual_deadlock` and `pipe_wait_cycle` (closed dependency cycles)
+- `pipe_stall` and `pipe_delay_stall` (opposite end held open or `--pipe-delay-ms`)
+- `lock_contention` (`flock`/`fcntl` waiters correlated against `/proc/locks` holders)
+- `fifo_open_stall` (`openat` blocked in `wait_for_partner` with no FIFO peer)
+- `wait_stall` (parent waiting on a child at the deadline)
+
+Timer sleeps (`nanosleep` / `clock_nanosleep`) are labeled `sleeping` rather
+than `blocked` when another real pipe, lock, or wait diagnosis is present. For
+`pipe_stall` the summary and graph list all observed peer holders, with
+non-waiting leaves first. An inherited descriptor alone does not establish which
+process intended to use it.
+
+### Interactive process tree (offline HTML / SVG)
 
 ```sh
-subreap --html leak.html --kill-orphans -- sh -c 'sleep 10 </dev/null >/dev/null 2>&1 &'
-subreap --html stall.html --timeout-ms 450 -- bash -c 'head -c 1M /dev/zero | (sleep 5; cat)'
+subreap demo --html leak.html
+subreap --html deadlock.html --timeout-ms 1000 --kill-orphans -- python3 examples/pipe_deadlock.py
+subreap --html lock.html --timeout-ms 800 --kill-orphans -- sh examples/flock_contention.sh
 ```
 
-Open either file locally. Select any process or arrow endpoint to see its
-details, enlarge the tree, or expand the supervisor timeline. The page uses
-inline SVG and native browser controls, with no scripts or external assets.
-The tree shows the command and observed leaks, or the live snapshot at
-timeout. A dashed branch means that the original parent is absent.
-Short-lived processes may escape these snapshots.
+Open any generated file locally. Select a process or arrow endpoint to inspect
+its details, enlarge the tree, dim child waits, or expand the supervisor
+timeline. The page uses inline SVG, native CSS controls, and a dark OLED theme
+with zero JavaScript, zero external assets, and a strict
+`Content-Security-Policy`. `pipe_mutual_deadlock` renders as a curved two-node
+cycle loop alongside a concise fix hint box for known deadlock patterns. The
+tree shows the command and observed leaks, or the live snapshot at timeout. A
+dashed branch means that the original parent is absent. Short-lived processes
+may escape these snapshots.
 
-In the wait graph, each arrow runs from a blocked process to a peer or
-child. Pipe edges show the inode, operation and kernel wait channel.
-`pipe_wait_cycle` includes a child wait, while `pipe_mutual_deadlock` uses
-only pipe dependencies. `pipe_stall` and `wait_stall` describe waits at the
-deadline without a detected cycle. `pipe_delay_stall` identifies output
-held by the supervisor. A snapshot cannot prove a wait would last forever.
+In the wait graph, each arrow runs from a blocked process to a peer, lock
+holder, or child, showing the actual observed syscall (`write`, `splice`,
+`vmsplice`, `flock`, `openat`, `wait4`, etc.) and kernel wait channel. A
+snapshot cannot prove a wait would last forever.
 
 One small binary, **zero external crates**, Rust, Linux only (`x86_64` and
 `aarch64`). Works on Rust, Python, Go, Node, shell, or any other test command.
@@ -126,16 +162,21 @@ release page and check it with `sha256sum -c SHA256SUMS --ignore-missing`.
 
 ## GitHub Action
 
-A composite action lives at [`action.yml`](action.yml) and builds `subreap`
-offline with zero external dependencies:
+A composite action lives at [`action.yml`](action.yml). On tagged releases (`v*`),
+it downloads and `SHA256SUMS`-verifies the prebuilt release tarball for the
+runner's architecture, falling back cleanly to an offline zero-dependency build
+from `$GITHUB_ACTION_PATH`. It also emits `::error` workflow annotations on
+leaks, timeouts, or failures:
 
 ```yaml
-- uses: thulite-ai/subreap@main
+- uses: thulite-ai/subreap@v0.2.0
   with:
     command: cargo nextest run
     kill-orphans: 'true'
     timeout-ms: '600000'
     timeline: 'true'
+    exit-mode: thulite
+    html-path: subreap.html
     report-path: subreap-report.json
     evidence-path: subreap-evidence.json
 ```
@@ -144,11 +185,16 @@ offline with zero external dependencies:
 
 ```sh
 subreap [options] -- <cmd> [args...]
+subreap demo [--html <FILE>]
 ```
 
 The command runs with your stdin, stdout and stderr as they are: output is
 streamed straight through and nothing is buffered or reordered. `subreap`
 forwards SIGINT and SIGTERM to the command and waits for exactly its pid.
+On an interactive TTY (unless `NO_COLOR` is set), status labels receive subtle
+ANSI color; piped stderr stays plain text. When leaks survive without
+`--kill-orphans`, `subreap` prints an actionable hint
+(`hint: rerun with --kill-orphans, or: kill <pid> ...`).
 
 When the command exits, `subreap`:
 
@@ -159,11 +205,15 @@ When the command exits, `subreap`:
      `PYTEST_CURRENT_TEST`, `GO_TEST_NAME`, `CARGO_TEST_NAME`,
      `JEST_CURRENT_TEST`) from a bounded read of `/proc/<pid>/environ` and discards
      other keys;
-   - inspects safe aggregate resource forensics (`stdio_closed`, `VmRSS`,
-     listening TCP/UDP sockets, `flock`/POSIX/OFD locks, GPU devices
-     `/dev/nvidia*` and `/dev/dri/render*`, deleted open files, and regular
-     file count) while keeping raw filesystem paths redacted unless
-     `--show-resources` is passed;
+   - inspects safe aggregate resource forensics (distinguishing `closed stdio`
+     from `stdio -> /dev/null` without inflating FD counts, `VmRSS`, listening
+     TCP/UDP sockets, `flock`/POSIX/OFD locks, GPU devices `/dev/nvidia*` and
+     `/dev/dri/render*`, deleted open files, and regular file count) while
+     subtracting descriptors (`>= 3`) already open in the supervisor at startup
+     (unless `--include-inherited-fds` is set) and keeping raw filesystem paths
+     redacted unless `--show-resources` is passed;
+   - re-samples `comm` right before cleanup/reporting so pre-exec races (such
+     as `setsid sleep`) resolve to the final executable name;
 3. collects the zombies it adopted (`waitpid(-1, WNOHANG)`), both during the
    run and at exit, so they never pile up;
 4. with `--kill-orphans`, sends SIGTERM+SIGCONT, waits `--kill-wait-ms`, then
@@ -211,13 +261,15 @@ run-wrapper = "subreap"
 | `--timeout-ms <N>` | Wall-clock limit. On expiry runs deadlock autopsy, attempts bounded tree cleanup, reports observed `survivors`, and exits 65. |
 | `--tiny-pipe` | Give the command pipes for stdout and stderr shrunk to one page (`F_SETPIPE_SZ`, 4096 bytes on most machines), drained concurrently. |
 | `--pipe-delay-ms <N>` | Implies `--tiny-pipe`. Delay reading stdout/stderr for the first N ms (or until exit) so commands writing more than a page stall and deadlocks surface. |
-| `--resources` | Inspect safe held-resource summaries on live survivors (`closed stdio`, `RSS`, listening ports, locks, GPU devices, deleted files). On by default. |
+| `--resources` | Inspect safe held-resource summaries on live survivors (`closed stdio` / `stdio -> /dev/null`, `RSS`, listening ports, locks, GPU devices, deleted files; subtracts supervisor-inherited FDs `>= 3`). On by default. |
 | `--no-resources` | Disable held-resource inspection, including raw paths. |
 | `--show-resources` | Enable resource inspection and include raw file, lock and GPU device paths in all reports. Off by default. |
-| `--deadlock-autopsy` | Snapshot `/proc/<pid>/syscall`, `wchan`, `stat`, and pipe descriptors right before timeout cleanup. Automatic on `--timeout-ms`. |
+| `--include-inherited-fds` | Do not subtract descriptors (`>= 3`) already open in `subreap` at startup when auditing live survivors. Off by default. |
+| `--deadlock-autopsy` | Snapshot `/proc/<pid>/syscall`, `wchan`, `stat`, pipe descriptors, and `/proc/locks` right before timeout cleanup. Automatic on `--timeout-ms`. |
 | `--timeline` | Print monotonic `+  14 ms  ...` supervisor-observed lifecycle transitions (explicitly observed transitions, not exhaustive fork tracing). |
 | `--cgroup <MODE>` | Delegated cgroup v2 containment: `off` (default), `auto`, or `require`. Moves the child into an ephemeral sub-cgroup before `exec`, reads `memory.peak`, `pids.peak`, and `cgroup.events` (`populated`), and uses `cgroup.kill` on hard cleanup. `require` exits 2 if delegation is unavailable (never silently degrades). |
 | `--cgroup-root <DIR>` | Use this writable delegated directory under `/sys/fs/cgroup`. Implies `require` unless `auto` is specified. Conflicts with `off`. |
+| `--exit-mode <MODE>` | Exit-code convention: `compat` (default: `0`/`64`/`65`/command code) or `thulite` (`0` clean, `1` leak/timeout/command failure, `2` setup error). |
 | `--html <FILE>` | Write a single offline interactive HTML process tree, wait graph on timeout, and timeline. |
 | `--json` | Also print the backward-compatible report as one JSON line, last on stderr. |
 | `--report <FILE>` | Write clean versioned JSON (`schema_version: 2`) to `FILE`, independent of the wrapped command's stderr. Fails closed (exit 2) if unwritable. |
@@ -246,6 +298,8 @@ remove the reported directory with `rmdir`.
 
 ### Exit codes
 
+With `--exit-mode compat` (default):
+
 | Code | Meaning |
 |---|---|
 | `0` | The command exited 0 and left no live or zombie descendant (no live one, with `--ignore-zombies`). |
@@ -254,9 +308,13 @@ remove the reported directory with `rmdir`.
 | `65` | `--timeout-ms` expired. Deadlock autopsy and bounded tree cleanup ran; check `survivors` in the report to see whether any unkillable or restricted processes remained. |
 | `2` | Bad command line, command could not start, `--cgroup require` without delegation, unwritable output path, or setup failure (`/proc` or subreaper unavailable). |
 
-The command's own exit code wins, so a command that itself exits 2, 64, or 65
-looks like subreap's. Use `--report <FILE>` or `--json` (`command_exit`,
-`timed_out`) to distinguish them unambiguously.
+With `--exit-mode thulite`: `0` = clean pass, `1` = leak, timeout, or command
+failure, `2` = subreap usage or setup error.
+
+In `compat` mode, the command's own exit code wins, so a command that itself
+exits 2, 64, or 65 looks like subreap's. Use `--exit-mode thulite`,
+`--report <FILE>`, or `--json` (`command_exit`, `timed_out`) to distinguish
+them unambiguously.
 
 ### JSON reports & `thulite-evidence-v1`
 
@@ -271,9 +329,9 @@ looks like subreap's. Use `--report <FILE>` or `--json` (`command_exit`,
  "settled":0,"elapsed_ms":74,"pipe_capacity":null,"exit_code":64,
  "leaks":[{"pid":3362025,"ppid":3361917,"state":"live","comm":"worker",
            "attributed_test":"net::leaks_helper","metadata_complete":true,
-           "resources":{"stdio_closed":true,"rss_kib":9400,
+           "resources":{"stdio_closed":true,"stdio_dev_null":false,"rss_kib":9400,
                         "listening_ports":["127.0.0.1:57937"],
-                        "open_fds":2,"open_sockets":1,"open_locks":1,"flock_locks":1,
+                        "open_fds":2,"inherited_fds":0,"open_sockets":1,"open_locks":1,"flock_locks":1,
                         "deleted_files":0,"gpu_devices":0,"regular_files":1,
                         "inspection_complete":true},
            "terminated":true,"wait_status":"signaled 15"}]}
@@ -348,8 +406,9 @@ src/html.rs        interactive offline process tree and wait graph
 src/evidence.rs    thulite-evidence-v1 receipt and subjects
 src/sha256.rs      SHA-256 digests for evidence subjects
 src/json.rs        JSON string/array serialization with control & bidi escaping
-src/sys.rs         the only file with unsafe code (prctl, waitpid, kill, fcntl, sigaction, pidfd, pre_exec write)
-action.yml         zero-dependency composite GitHub Action
+src/sys.rs         the only file with unsafe code (prctl, waitpid, kill, fcntl, sigaction, pidfd, setsid, flock, close, pre_exec write)
+examples/          runnable pipe_deadlock.py and flock_contention.sh deadlock demos
+action.yml         SHA256SUMS-verified prebuilt / offline-fallback composite GitHub Action
 tests/live.rs      real commands on a real Linux kernel
 tests/lints.rs     proves unsafe lives only in src/sys.rs, and zero dependencies/targets/build scripts
 ```

@@ -45,6 +45,14 @@ use cli::{Options, Parsed};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if let Some(code) = supervise::maybe_run_demo_worker() {
+        return code;
+    }
+
     match cli::parse(std::env::args_os().skip(1)) {
         Ok(Parsed::Help) => {
             println!("{}", cli::HELP);
@@ -55,6 +63,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Parsed::Run(opts)) => run(&opts),
+        Ok(Parsed::Demo(opts)) => run_demo(&opts),
         Err(message) => {
             eprintln!("subreap: {message}\nTry `subreap --help`.");
             ExitCode::from(report::EXIT_SETUP)
@@ -66,10 +75,12 @@ fn main() -> ExitCode {
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
-fn run(opts: &Options) -> ExitCode {
-    let result = supervise::run(opts);
+fn emit_outputs(
+    opts: &Options,
+    result: &Result<report::Report, String>,
+) -> (u8, Vec<evidence::Subject>) {
     let mut artifacts = Vec::new();
-    let mut code = match &result {
+    let code = match result {
         Ok(report) => {
             let clean = report.exit_code() == 0
                 && report.leaks.is_empty()
@@ -82,6 +93,7 @@ fn run(opts: &Options) -> ExitCode {
                 resources: opts.resources,
                 show_resources: opts.show_resources,
                 timeline: opts.timeline,
+                color: report::stderr_wants_color(),
             };
             if !(opts.quiet && clean) {
                 eprint!("{}", report.human(render));
@@ -116,6 +128,16 @@ fn run(opts: &Options) -> ExitCode {
             report::EXIT_SETUP
         }
     };
+    (code, artifacts)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn run(opts: &Options) -> ExitCode {
+    let result = supervise::run(opts);
+    let (mut code, artifacts) = emit_outputs(opts, &result);
     if let Some(path) = &opts.evidence_path {
         let body = evidence::receipt(opts, result.as_ref().ok(), code, artifacts);
         if let Err(e) = std::fs::write(path, body) {
@@ -129,6 +151,44 @@ fn run(opts: &Options) -> ExitCode {
     ExitCode::from(code)
 }
 
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn run_demo(opts: &Options) -> ExitCode {
+    let (result, effective_opts) = match supervise::run_demo(opts) {
+        Ok((rep, eff)) => (Ok(rep), eff),
+        Err(msg) => (Err(msg), opts.clone()),
+    };
+    let (mut code, artifacts) = emit_outputs(&effective_opts, &result);
+    if let Some(path) = &effective_opts.evidence_path {
+        let body = evidence::receipt(&effective_opts, result.as_ref().ok(), code, artifacts);
+        if let Err(e) = std::fs::write(path, body) {
+            eprintln!(
+                "subreap: cannot write evidence {} ({e})",
+                report::escape_human(&path.to_string_lossy())
+            );
+            code = report::EXIT_SETUP;
+        }
+    }
+    if code == report::EXIT_SETUP {
+        return ExitCode::from(report::EXIT_SETUP);
+    }
+    if let Ok(rep) = &result
+        && rep.survivors == 0
+        && rep.leaked_live() > 0
+    {
+        if let Some(path) = &effective_opts.html_path {
+            eprintln!(
+                "subreap: demo wrote interactive report to {}",
+                report::escape_human(&path.to_string_lossy())
+            );
+        }
+        return ExitCode::SUCCESS;
+    }
+    ExitCode::from(report::EXIT_SETUP)
+}
+
 #[cfg(not(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -140,4 +200,12 @@ fn run(_opts: &Options) -> ExitCode {
         env!("CARGO_PKG_VERSION")
     );
     ExitCode::from(report::EXIT_SETUP)
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+fn run_demo(opts: &Options) -> ExitCode {
+    run(opts)
 }

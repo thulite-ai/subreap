@@ -287,15 +287,110 @@ fn split_dev(dev: u64) -> (u64, u64) {
     (major, minor)
 }
 
+/// Snapshot of descriptors already open in the `subreap` supervisor at startup
+/// so inherited caller FDs (sockets, GPU devices, deleted files, parent pipes)
+/// are not falsely blamed on leaked descendants or timeout pipe graphs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InheritedFds {
+    /// Canonical `readlink` targets of supervisor descriptors `>= 3`
+    /// (excluding `anon_inode:*`).
+    pub(crate) extra_targets: BTreeSet<String>,
+    /// `(fd, target)` pairs for supervisor `anon_inode:*` descriptors `>= 3`.
+    pub(crate) extra_anon_fds: BTreeSet<(u32, String)>,
+    /// `(major, minor, ino)` for supervisor filesystem descriptors `>= 3`.
+    pub(crate) extra_dev_inos: BTreeSet<(u64, u64, u64)>,
+    /// Pipe inodes already open in the supervisor (across all fds).
+    pub(crate) pipe_inodes: BTreeSet<u64>,
+}
+
+impl InheritedFds {
+    /// Snapshots `/proc/self/fd` before creating tiny pipes or spawning the
+    /// supervised command.
+    pub(crate) fn snapshot_self() -> Self {
+        let mut out = Self::default();
+        let me = std::process::id();
+        let self_fd_dir = format!("/proc/{me}/fd");
+        let Ok(entries) = fs::read_dir("/proc/self/fd") else {
+            return out;
+        };
+        for entry in entries.flatten() {
+            let Some(fd_num) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(link) = fs::read_link(entry.path()) else {
+                continue;
+            };
+            let target = link.to_string_lossy().into_owned();
+            // Skip our own `read_dir("/proc/self/fd")` handle.
+            if target == self_fd_dir || target == "/proc/self/fd" {
+                continue;
+            }
+            if let Some(ino) = parse_pipe_inode(&target) {
+                out.pipe_inodes.insert(ino);
+            }
+            if fd_num >= 3 {
+                if target.starts_with("anon_inode:") {
+                    out.extra_anon_fds.insert((fd_num, target));
+                } else {
+                    if target.starts_with('/')
+                        && let Ok(meta) = fs::metadata(entry.path())
+                    {
+                        let (maj, min) = split_dev(meta.dev());
+                        out.extra_dev_inos.insert((maj, min, meta.ino()));
+                    }
+                    out.extra_targets.insert(target);
+                }
+            }
+        }
+        out
+    }
+
+    /// True if `fd_num >= 3` matches a descriptor that was already open in the
+    /// supervisor at startup.
+    pub(crate) fn is_inherited_extra(
+        &self,
+        fd_num: Option<u32>,
+        fd_path: &Path,
+        target: &str,
+    ) -> bool {
+        let Some(fd) = fd_num else {
+            return false;
+        };
+        if fd < 3 {
+            return false;
+        }
+        if target.starts_with("anon_inode:") {
+            return self.extra_anon_fds.contains(&(fd, target.to_owned()));
+        }
+        if self.extra_targets.contains(target) {
+            return true;
+        }
+        if target.starts_with('/')
+            && let Ok(meta) = fs::metadata(fd_path)
+        {
+            let (maj, min) = split_dev(meta.dev());
+            return self.extra_dev_inos.contains(&(maj, min, meta.ino()));
+        }
+        false
+    }
+}
+
 /// Inspects held resources for a live survivor before signalling/killing.
 ///
 /// Re-checks `(pid, starttime)` at the end so stale data from a reused pid is
 /// never reported. Raw filesystem paths are only collected when
-/// `include_details` is true (`--show-resources`).
+/// `include_details` is true (`--show-resources`). When `inherited` is `Some`,
+/// descriptors `>= 3` already open in the supervisor at startup are subtracted
+/// from leak counts and tallied in `inherited_fds`.
 pub(crate) fn inspect_resources(
     pid: u32,
     starttime: u64,
     include_details: bool,
+    inherited: Option<&InheritedFds>,
 ) -> ResourceForensics {
     let mut out = ResourceForensics {
         inspection_complete: true,
@@ -314,20 +409,22 @@ pub(crate) fn inspect_resources(
     let mut socket_inodes = BTreeSet::new();
     let mut file_dev_inos: BTreeMap<(u64, u64, u64), String> = BTreeMap::new();
     let mut has_open_stdio = false;
+    let mut has_dev_null_stdio = false;
     let mut fd_dir_ok = false;
+    let mut scanned = 0usize;
 
     if let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) {
         fd_dir_ok = true;
         for entry in entries {
-            if out.open_fds >= MAX_FDS_PER_PROC {
+            if scanned >= MAX_FDS_PER_PROC {
                 out.inspection_complete = false;
                 break;
             }
+            scanned = scanned.saturating_add(1);
             let Ok(entry) = entry else {
                 out.inspection_complete = false;
                 continue;
             };
-            out.open_fds = out.open_fds.saturating_add(1);
             let fd_name = entry.file_name();
             let fd_num = fd_name.to_str().and_then(|s| s.parse::<u32>().ok());
             let Ok(link) = fs::read_link(entry.path()) else {
@@ -335,9 +432,21 @@ pub(crate) fn inspect_resources(
                 continue;
             };
             let target = link.to_string_lossy().into_owned();
-            if matches!(fd_num, Some(0..=2)) && is_stdio_stream(&target) {
-                has_open_stdio = true;
+            if matches!(fd_num, Some(0..=2)) {
+                if target == "/dev/null" {
+                    has_dev_null_stdio = true;
+                    continue;
+                }
+                if is_stdio_stream(&target) {
+                    has_open_stdio = true;
+                }
+            } else if inherited
+                .is_some_and(|inh| inh.is_inherited_extra(fd_num, &entry.path(), &target))
+            {
+                out.inherited_fds = out.inherited_fds.saturating_add(1);
+                continue;
             }
+            out.open_fds = out.open_fds.saturating_add(1);
             classify_fd(
                 &entry.path(),
                 &target,
@@ -350,7 +459,8 @@ pub(crate) fn inspect_resources(
     } else {
         out.inspection_complete = false;
     }
-    out.stdio_closed = fd_dir_ok && !has_open_stdio;
+    out.stdio_closed = fd_dir_ok && !has_open_stdio && !has_dev_null_stdio;
+    out.stdio_dev_null = fd_dir_ok && !has_open_stdio && has_dev_null_stdio;
 
     if !socket_inodes.is_empty() {
         out.listening_ports = listening_ports(pid, &socket_inodes, &mut out.inspection_complete);
@@ -425,7 +535,7 @@ fn classify_fd(
         socket_inodes.insert(ino);
         return;
     }
-    if target.starts_with("pipe:[") || target.starts_with("anon_inode:[") {
+    if target.starts_with("pipe:[") || target.starts_with("anon_inode:") {
         return;
     }
     if is_gpu_device(target) {
@@ -601,6 +711,96 @@ fn parse_lock_dev_ino(s: &str) -> Option<(u64, u64, u64)> {
     Some((maj, min, ino))
 }
 
+/// One parsed line of `/proc/locks` (either a held lock or a `->` waiter).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProcLockEntry {
+    pub(crate) waiting: bool,
+    pub(crate) kind: String,
+    pub(crate) owner_pid: Option<u32>,
+    pub(crate) dev_ino: (u64, u64, u64),
+}
+
+/// Parses every held and waiting entry in `/proc/locks`.
+pub(crate) fn parse_all_proc_locks(text: &str) -> Vec<ProcLockEntry> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let Some(_ordinal) = it.next() else { continue };
+        let Some(first) = it.next() else { continue };
+        let (waiting, kind) = if first == "->" {
+            let Some(k) = it.next() else { continue };
+            (true, k)
+        } else {
+            (false, first)
+        };
+        let Some(_mode) = it.next() else { continue };
+        let Some(_access) = it.next() else { continue };
+        let Some(owner_str) = it.next() else { continue };
+        let Some(dev_ino_str) = it.next() else {
+            continue;
+        };
+        let Some(dev_ino) = parse_lock_dev_ino(dev_ino_str) else {
+            continue;
+        };
+        out.push(ProcLockEntry {
+            waiting,
+            kind: kind.to_owned(),
+            owner_pid: owner_str.parse::<u32>().ok(),
+            dev_ino,
+        });
+    }
+    out
+}
+
+/// Reads and parses `/proc/locks` (bounded).
+pub(crate) fn read_proc_locks() -> Vec<ProcLockEntry> {
+    read_bounded("/proc/locks", TABLE_PROC_MAX).map_or_else(Vec::new, |raw| {
+        parse_all_proc_locks(&String::from_utf8_lossy(&raw))
+    })
+}
+
+/// Reads `(major, minor, ino)` for `/proc/<pid>/fd/<fd>`.
+pub(crate) fn read_fd_dev_ino(pid: u32, fd: u32) -> Option<(u64, u64, u64)> {
+    let meta = fs::metadata(format!("/proc/{pid}/fd/{fd}")).ok()?;
+    let (maj, min) = split_dev(meta.dev());
+    Some((maj, min, meta.ino()))
+}
+
+/// Collects `(major, minor, ino)` for non-inherited filesystem fds open in `pid`.
+pub(crate) fn read_open_file_inodes(
+    pid: u32,
+    inherited: &InheritedFds,
+) -> BTreeSet<(u64, u64, u64)> {
+    let mut out = BTreeSet::new();
+    let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else {
+        return out;
+    };
+    for (scanned, entry) in entries.flatten().enumerate() {
+        if scanned >= MAX_FDS_PER_PROC {
+            break;
+        }
+        let fd_num = entry
+            .file_name()
+            .to_str()
+            .and_then(|s| s.parse::<u32>().ok());
+        let Ok(link) = fs::read_link(entry.path()) else {
+            continue;
+        };
+        let target = link.to_string_lossy();
+        if !target.starts_with('/') {
+            continue;
+        }
+        if inherited.is_inherited_extra(fd_num, &entry.path(), &target) {
+            continue;
+        }
+        if let Ok(meta) = fs::metadata(entry.path()) {
+            let (maj, min) = split_dev(meta.dev());
+            out.insert((maj, min, meta.ino()));
+        }
+    }
+    out
+}
+
 // ---- deadlock autopsy ----
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -650,45 +850,58 @@ fn arg_as_signed_pid(arg: Option<u64>) -> Option<i32> {
     i32::try_from(signed).ok()
 }
 
-#[cfg(target_arch = "x86_64")]
+fn fd_syscall(name: &str, fd: Option<u32>) -> SyscallInfo {
+    SyscallInfo {
+        name: name.to_owned(),
+        fd,
+        out_fd: None,
+        wait_target_pid: None,
+    }
+}
+
 fn decode_syscall(nr: i64, arg0: Option<u64>, arg1: Option<u64>, arg2: Option<u64>) -> SyscallInfo {
+    if cfg!(target_arch = "aarch64") {
+        decode_syscall_aarch64(nr, arg0, arg1, arg2)
+    } else {
+        decode_syscall_x86_64(nr, arg0, arg1, arg2)
+    }
+}
+
+fn decode_syscall_x86_64(
+    nr: i64,
+    arg0: Option<u64>,
+    arg1: Option<u64>,
+    arg2: Option<u64>,
+) -> SyscallInfo {
     match nr {
-        0 => SyscallInfo {
-            name: String::from("read"),
-            fd: arg_as_fd(arg0),
-            out_fd: None,
-            wait_target_pid: None,
-        },
-        1 => SyscallInfo {
-            name: String::from("write"),
-            fd: arg_as_fd(arg0),
-            out_fd: None,
-            wait_target_pid: None,
-        },
-        19 => SyscallInfo {
-            name: String::from("readv"),
-            fd: arg_as_fd(arg0),
-            out_fd: None,
-            wait_target_pid: None,
-        },
-        20 => SyscallInfo {
-            name: String::from("writev"),
-            fd: arg_as_fd(arg0),
-            out_fd: None,
-            wait_target_pid: None,
-        },
+        0 => fd_syscall("read", arg_as_fd(arg0)),
+        1 => fd_syscall("write", arg_as_fd(arg0)),
+        2 => simple_syscall("open"),
+        7 => simple_syscall("poll"),
+        19 => fd_syscall("readv", arg_as_fd(arg0)),
+        20 => fd_syscall("writev", arg_as_fd(arg0)),
+        23 => simple_syscall("select"),
+        35 => simple_syscall("nanosleep"),
         40 => SyscallInfo {
             name: String::from("sendfile"),
             fd: arg_as_fd(arg1),
             out_fd: arg_as_fd(arg0),
             wait_target_pid: None,
         },
+        42 => fd_syscall("connect", arg_as_fd(arg0)),
+        43 => fd_syscall("accept", arg_as_fd(arg0)),
+        45 => fd_syscall("recvfrom", arg_as_fd(arg0)),
         61 => SyscallInfo {
             name: String::from("wait4"),
             fd: None,
             out_fd: None,
             wait_target_pid: arg_as_signed_pid(arg0),
         },
+        72 => fd_syscall("fcntl", arg_as_fd(arg0)),
+        73 => fd_syscall("flock", arg_as_fd(arg0)),
+        202 => simple_syscall("futex"),
+        230 => simple_syscall("clock_nanosleep"),
+        232 => simple_syscall("epoll_wait"),
         247 => SyscallInfo {
             name: String::from("waitid"),
             fd: None,
@@ -700,12 +913,7 @@ fn decode_syscall(nr: i64, arg0: Option<u64>, arg1: Option<u64>, arg2: Option<u6
                 Some(-1)
             },
         },
-        7 => simple_syscall("poll"),
-        23 => simple_syscall("select"),
-        35 => simple_syscall("nanosleep"),
-        202 => simple_syscall("futex"),
-        230 => simple_syscall("clock_nanosleep"),
-        232 => simple_syscall("epoll_wait"),
+        257 => simple_syscall("openat"),
         270 => simple_syscall("pselect6"),
         271 => simple_syscall("ppoll"),
         275 => SyscallInfo {
@@ -714,49 +922,72 @@ fn decode_syscall(nr: i64, arg0: Option<u64>, arg1: Option<u64>, arg2: Option<u6
             out_fd: arg_as_fd(arg2),
             wait_target_pid: None,
         },
+        276 => SyscallInfo {
+            name: String::from("tee"),
+            fd: arg_as_fd(arg0),
+            out_fd: arg_as_fd(arg1),
+            wait_target_pid: None,
+        },
+        278 => SyscallInfo {
+            name: String::from("vmsplice"),
+            fd: arg_as_fd(arg0),
+            out_fd: arg_as_fd(arg0),
+            wait_target_pid: None,
+        },
         281 => simple_syscall("epoll_pwait"),
+        288 => fd_syscall("accept4", arg_as_fd(arg0)),
         326 => SyscallInfo {
             name: String::from("copy_file_range"),
             fd: arg_as_fd(arg0),
             out_fd: arg_as_fd(arg2),
             wait_target_pid: None,
         },
+        426 => fd_syscall("io_uring_enter", arg_as_fd(arg0)),
+        441 => simple_syscall("epoll_pwait2"),
         other => simple_syscall(&format!("syscall_{other}")),
     }
 }
 
-#[cfg(target_arch = "aarch64")]
-fn decode_syscall(nr: i64, arg0: Option<u64>, arg1: Option<u64>, arg2: Option<u64>) -> SyscallInfo {
+fn decode_syscall_aarch64(
+    nr: i64,
+    arg0: Option<u64>,
+    arg1: Option<u64>,
+    arg2: Option<u64>,
+) -> SyscallInfo {
     match nr {
-        63 => SyscallInfo {
-            name: String::from("read"),
-            fd: arg_as_fd(arg0),
-            out_fd: None,
+        22 => simple_syscall("epoll_pwait"),
+        25 => fd_syscall("fcntl", arg_as_fd(arg0)),
+        32 => fd_syscall("flock", arg_as_fd(arg0)),
+        56 => simple_syscall("openat"),
+        63 => fd_syscall("read", arg_as_fd(arg0)),
+        64 => fd_syscall("write", arg_as_fd(arg0)),
+        65 => fd_syscall("readv", arg_as_fd(arg0)),
+        66 => fd_syscall("writev", arg_as_fd(arg0)),
+        71 => SyscallInfo {
+            name: String::from("sendfile"),
+            fd: arg_as_fd(arg1),
+            out_fd: arg_as_fd(arg0),
             wait_target_pid: None,
         },
-        64 => SyscallInfo {
-            name: String::from("write"),
+        72 => simple_syscall("pselect6"),
+        73 => simple_syscall("ppoll"),
+        75 => SyscallInfo {
+            name: String::from("vmsplice"),
             fd: arg_as_fd(arg0),
-            out_fd: None,
+            out_fd: arg_as_fd(arg0),
             wait_target_pid: None,
         },
-        65 => SyscallInfo {
-            name: String::from("readv"),
+        76 => SyscallInfo {
+            name: String::from("splice"),
             fd: arg_as_fd(arg0),
-            out_fd: None,
+            out_fd: arg_as_fd(arg2),
             wait_target_pid: None,
         },
-        66 => SyscallInfo {
-            name: String::from("writev"),
+        77 => SyscallInfo {
+            name: String::from("tee"),
             fd: arg_as_fd(arg0),
-            out_fd: None,
+            out_fd: arg_as_fd(arg1),
             wait_target_pid: None,
-        },
-        260 => SyscallInfo {
-            name: String::from("wait4"),
-            fd: None,
-            out_fd: None,
-            wait_target_pid: arg_as_signed_pid(arg0),
         },
         95 => SyscallInfo {
             name: String::from("waitid"),
@@ -768,30 +999,27 @@ fn decode_syscall(nr: i64, arg0: Option<u64>, arg1: Option<u64>, arg2: Option<u6
                 Some(-1)
             },
         },
-        22 => simple_syscall("epoll_pwait"),
-        71 => SyscallInfo {
-            name: String::from("sendfile"),
-            fd: arg_as_fd(arg1),
-            out_fd: arg_as_fd(arg0),
-            wait_target_pid: None,
-        },
-        72 => simple_syscall("pselect6"),
-        73 => simple_syscall("ppoll"),
-        76 => SyscallInfo {
-            name: String::from("splice"),
-            fd: arg_as_fd(arg0),
-            out_fd: arg_as_fd(arg2),
-            wait_target_pid: None,
-        },
         98 => simple_syscall("futex"),
         101 => simple_syscall("nanosleep"),
         115 => simple_syscall("clock_nanosleep"),
+        202 => fd_syscall("accept", arg_as_fd(arg0)),
+        203 => fd_syscall("connect", arg_as_fd(arg0)),
+        207 => fd_syscall("recvfrom", arg_as_fd(arg0)),
+        242 => fd_syscall("accept4", arg_as_fd(arg0)),
+        260 => SyscallInfo {
+            name: String::from("wait4"),
+            fd: None,
+            out_fd: None,
+            wait_target_pid: arg_as_signed_pid(arg0),
+        },
         285 => SyscallInfo {
             name: String::from("copy_file_range"),
             fd: arg_as_fd(arg0),
             out_fd: arg_as_fd(arg2),
             wait_target_pid: None,
         },
+        426 => fd_syscall("io_uring_enter", arg_as_fd(arg0)),
+        441 => simple_syscall("epoll_pwait2"),
         other => simple_syscall(&format!("syscall_{other}")),
     }
 }
@@ -856,18 +1084,27 @@ fn read_pipe_fds(pid: u32) -> BTreeMap<u32, (u64, PipeEnd)> {
 
 /// Snapshots `/proc/<pid>/syscall`, `/proc/<pid>/wchan`, `/proc/<pid>/stat`,
 /// and pipe fds for one live descendant right before timeout cleanup.
-pub(crate) fn snapshot_blocked_proc(p: &Proc) -> BlockedProc {
+///
+/// Pipe inodes already open in the supervisor at startup (`inherited`) are
+/// excluded from `pipe_read_inodes` and `pipe_write_inodes` so inherited
+/// parent pipes never pollute deadlock peer edges.
+pub(crate) fn snapshot_blocked_proc(p: &Proc, inherited: &InheritedFds) -> BlockedProc {
     let syscall = read_bounded(format!("/proc/{}/syscall", p.pid), SMALL_PROC_MAX)
         .and_then(|raw| parse_syscall(&String::from_utf8_lossy(&raw)));
     let wchan = read_bounded(format!("/proc/{}/wchan", p.pid), SMALL_PROC_MAX)
         .map_or_else(String::new, |raw| {
             String::from_utf8_lossy(&raw).trim().to_owned()
         });
-    let pipe_fds = read_pipe_fds(p.pid);
+    let all_pipe_fds = read_pipe_fds(p.pid);
+    let own_pipe_fds: BTreeMap<u32, (u64, PipeEnd)> = all_pipe_fds
+        .iter()
+        .filter(|(_, (ino, _))| !inherited.pipe_inodes.contains(ino))
+        .map(|(&fd, &val)| (fd, val))
+        .collect();
 
     let mut read_set = BTreeSet::new();
     let mut write_set = BTreeSet::new();
-    for &(inode, end) in pipe_fds.values() {
+    for &(inode, end) in own_pipe_fds.values() {
         match end {
             PipeEnd::Read => {
                 read_set.insert(inode);
@@ -882,9 +1119,10 @@ pub(crate) fn snapshot_blocked_proc(p: &Proc) -> BlockedProc {
         }
     }
 
-    let blocked_pipe_inode = resolve_blocked_pipe(syscall.as_ref(), &wchan, &pipe_fds);
+    let blocked_pipe_inode = resolve_blocked_pipe(syscall.as_ref(), &wchan, &own_pipe_fds)
+        .or_else(|| resolve_blocked_pipe_explicit(syscall.as_ref(), &wchan, &all_pipe_fds));
     let syscall_fd = syscall.as_ref().and_then(|s| {
-        if matches!(s.name.as_str(), "splice" | "sendfile" | "copy_file_range") {
+        if is_transfer_pipe_syscall(&s.name) {
             if wchan_is_pipe_write(&wchan) {
                 s.out_fd.or(s.fd)
             } else if wchan_is_pipe_read(&wchan) {
@@ -892,7 +1130,7 @@ pub(crate) fn snapshot_blocked_proc(p: &Proc) -> BlockedProc {
             } else {
                 s.out_fd
                     .filter(|fd| {
-                        pipe_fds.get(fd).is_some_and(|&(_, end)| {
+                        all_pipe_fds.get(fd).is_some_and(|&(_, end)| {
                             matches!(end, PipeEnd::Write | PipeEnd::ReadWrite)
                         })
                     })
@@ -918,6 +1156,13 @@ pub(crate) fn snapshot_blocked_proc(p: &Proc) -> BlockedProc {
     }
 }
 
+fn is_transfer_pipe_syscall(name: &str) -> bool {
+    matches!(
+        name,
+        "splice" | "sendfile" | "copy_file_range" | "vmsplice" | "tee"
+    )
+}
+
 fn wchan_is_pipe_write(wchan: &str) -> bool {
     wchan.contains("pipe_write") || wchan.contains("pipe_wait_writable")
 }
@@ -926,44 +1171,54 @@ fn wchan_is_pipe_read(wchan: &str) -> bool {
     wchan.contains("pipe_read") || wchan.contains("pipe_wait_readable")
 }
 
-fn resolve_blocked_pipe(
+fn resolve_blocked_pipe_explicit(
     syscall: Option<&SyscallInfo>,
     wchan: &str,
     pipe_fds: &BTreeMap<u32, (u64, PipeEnd)>,
 ) -> Option<u64> {
-    if let Some(sc) = syscall {
-        if matches!(sc.name.as_str(), "write" | "writev" | "read" | "readv")
+    let sc = syscall?;
+    if matches!(sc.name.as_str(), "write" | "writev" | "read" | "readv")
+        && let Some(fd) = sc.fd
+        && let Some(&(inode, _)) = pipe_fds.get(&fd)
+    {
+        return Some(inode);
+    }
+    if is_transfer_pipe_syscall(&sc.name) {
+        if wchan_is_pipe_write(wchan)
+            && let Some(fd) = sc.out_fd
+            && let Some(&(inode, _)) = pipe_fds.get(&fd)
+        {
+            return Some(inode);
+        }
+        if wchan_is_pipe_read(wchan)
             && let Some(fd) = sc.fd
             && let Some(&(inode, _)) = pipe_fds.get(&fd)
         {
             return Some(inode);
         }
-        if matches!(sc.name.as_str(), "splice" | "sendfile" | "copy_file_range") {
-            if wchan_is_pipe_write(wchan)
-                && let Some(fd) = sc.out_fd
-                && let Some(&(inode, _)) = pipe_fds.get(&fd)
-            {
-                return Some(inode);
-            }
-            if wchan_is_pipe_read(wchan)
-                && let Some(fd) = sc.fd
-                && let Some(&(inode, _)) = pipe_fds.get(&fd)
-            {
-                return Some(inode);
-            }
-            if let Some(fd) = sc.out_fd
-                && let Some(&(inode, end)) = pipe_fds.get(&fd)
-                && matches!(end, PipeEnd::Write | PipeEnd::ReadWrite)
-            {
-                return Some(inode);
-            }
-            if let Some(fd) = sc.fd
-                && let Some(&(inode, end)) = pipe_fds.get(&fd)
-                && matches!(end, PipeEnd::Read | PipeEnd::ReadWrite)
-            {
-                return Some(inode);
-            }
+        if let Some(fd) = sc.out_fd
+            && let Some(&(inode, end)) = pipe_fds.get(&fd)
+            && matches!(end, PipeEnd::Write | PipeEnd::ReadWrite)
+        {
+            return Some(inode);
         }
+        if let Some(fd) = sc.fd
+            && let Some(&(inode, end)) = pipe_fds.get(&fd)
+            && matches!(end, PipeEnd::Read | PipeEnd::ReadWrite)
+        {
+            return Some(inode);
+        }
+    }
+    None
+}
+
+fn resolve_blocked_pipe(
+    syscall: Option<&SyscallInfo>,
+    wchan: &str,
+    pipe_fds: &BTreeMap<u32, (u64, PipeEnd)>,
+) -> Option<u64> {
+    if let Some(ino) = resolve_blocked_pipe_explicit(syscall, wchan, pipe_fds) {
+        return Some(ino);
     }
     if wchan_is_pipe_write(wchan) {
         let mut writes = pipe_fds
@@ -986,10 +1241,8 @@ fn is_write_blocked(p: &BlockedProc) -> bool {
     p.blocked_pipe_inode.is_some()
         && (matches!(p.syscall.as_deref(), Some("write" | "writev"))
             || wchan_is_pipe_write(&p.wchan)
-            || (matches!(
-                p.syscall.as_deref(),
-                Some("splice" | "sendfile" | "copy_file_range")
-            ) && !wchan_is_pipe_read(&p.wchan)
+            || (p.syscall.as_deref().is_some_and(is_transfer_pipe_syscall)
+                && !wchan_is_pipe_read(&p.wchan)
                 && p.blocked_pipe_inode
                     .is_some_and(|ino| p.pipe_write_inodes.contains(&ino))))
 }
@@ -998,10 +1251,8 @@ fn is_read_blocked(p: &BlockedProc) -> bool {
     p.blocked_pipe_inode.is_some()
         && (matches!(p.syscall.as_deref(), Some("read" | "readv"))
             || wchan_is_pipe_read(&p.wchan)
-            || (matches!(
-                p.syscall.as_deref(),
-                Some("splice" | "sendfile" | "copy_file_range")
-            ) && !wchan_is_pipe_write(&p.wchan)
+            || (p.syscall.as_deref().is_some_and(is_transfer_pipe_syscall)
+                && !wchan_is_pipe_write(&p.wchan)
                 && p.blocked_pipe_inode.is_some_and(|ino| {
                     !p.pipe_write_inodes.contains(&ino) && p.pipe_read_inodes.contains(&ino)
                 })))
@@ -1011,12 +1262,47 @@ fn is_wait_blocked(p: &BlockedProc) -> bool {
     matches!(p.syscall.as_deref(), Some("wait4" | "waitid")) || p.wchan.contains("do_wait")
 }
 
+fn is_lock_wait_wchan(wchan: &str) -> bool {
+    wchan.contains("locks_lock_inode_wait")
+        || wchan.contains("posix_lock_inode_wait")
+        || wchan.contains("flock_lock_inode_wait")
+        || wchan.contains("locks_lock_file_wait")
+}
+
+/// True if `p` is blocked waiting on an `flock(2)` or `fcntl(2)` file lock.
+pub(crate) fn is_lock_blocked(p: &BlockedProc) -> bool {
+    is_lock_wait_wchan(&p.wchan)
+        || (matches!(p.syscall.as_deref(), Some("flock")) && !p.wchan.is_empty() && p.wchan != "0")
+}
+
+fn is_fifo_open_blocked(p: &BlockedProc) -> bool {
+    matches!(p.syscall.as_deref(), Some("openat" | "open")) && p.wchan.contains("wait_for_partner")
+}
+
+/// Lock-table context passed to [`analyze_deadlock_with_locks`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LockContext {
+    pub(crate) locks: Vec<ProcLockEntry>,
+    pub(crate) blocked_lock_inodes: BTreeMap<u32, (u64, u64, u64)>,
+    pub(crate) proc_open_inodes: BTreeMap<u32, BTreeSet<(u64, u64, u64)>>,
+}
+
 /// Analyzes snapshotted live descendants and any subreap-held `--pipe-delay-ms`
-/// pipes to detect pipe-write/read + `wait4`/`waitid` deadlock cycles and pipe
-/// backpressure stalls.
+/// pipes to detect pipe-write/read + `wait4`/`waitid` deadlock cycles, pipe
+/// stalls, `flock`/`fcntl` lock contention, and FIFO open stalls.
+#[cfg(test)]
 pub(crate) fn analyze_deadlock(
     procs: &[BlockedProc],
     held_subreap_pipes: &[(u64, &'static str)],
+) -> DeadlockAutopsy {
+    analyze_deadlock_with_locks(procs, held_subreap_pipes, &LockContext::default())
+}
+
+/// Full deadlock analyzer incorporating `/proc/locks` correlation.
+pub(crate) fn analyze_deadlock_with_locks(
+    procs: &[BlockedProc],
+    held_subreap_pipes: &[(u64, &'static str)],
+    lock_ctx: &LockContext,
 ) -> DeadlockAutopsy {
     let by_pid: BTreeMap<u32, &BlockedProc> = procs.iter().map(|p| (p.pid, p)).collect();
     let held_map: BTreeMap<u64, &'static str> = held_subreap_pipes.iter().copied().collect();
@@ -1043,7 +1329,7 @@ pub(crate) fn analyze_deadlock(
             )
         });
     }
-    let edges = build_wait_edges(procs, &by_pid, &held_map, &readers, &writers);
+    let edges = build_wait_edges(procs, &by_pid, &held_map, &readers, &writers, lock_ctx);
     let mut pipes: BTreeSet<u64> = edges.iter().filter_map(|e| e.pipe_inode).collect();
     for p in procs {
         if let Some(ino) = p.blocked_pipe_inode {
@@ -1136,6 +1422,50 @@ fn stall_summary(
             stalls.into_values().collect::<Vec<_>>().join("; "),
         );
     }
+
+    let lock_parts: Vec<String> = edges
+        .iter()
+        .filter(|e| e.relation == "lock_wait")
+        .filter_map(|edge| {
+            let from = by_pid.get(&edge.from_pid)?;
+            let lock_kind = match from.syscall.as_deref() {
+                Some("fcntl") => "fcntl lock",
+                _ => "flock",
+            };
+            let holder = match edge.to_pid {
+                Some(to) => by_pid.get(&to).map_or_else(
+                    || format!("held by external pid {to}"),
+                    |peer| format!("held by pid {} ({})", peer.pid, peer.comm),
+                ),
+                None => String::from("(holder outside supervised tree)"),
+            };
+            Some(format!(
+                "pid {} ({}) blocked on {lock_kind} {holder}",
+                from.pid, from.comm
+            ))
+        })
+        .collect();
+    if !lock_parts.is_empty() {
+        return ("lock_contention", lock_parts.join("; "));
+    }
+
+    let fifo_parts: Vec<String> = edges
+        .iter()
+        .filter(|e| e.relation == "fifo_open_wait")
+        .filter_map(|edge| {
+            let from = by_pid.get(&edge.from_pid)?;
+            Some(format!(
+                "pid {} ({}) blocked in {} (FIFO open with no peer)",
+                from.pid,
+                from.comm,
+                from.syscall.as_deref().unwrap_or("openat")
+            ))
+        })
+        .collect();
+    if !fifo_parts.is_empty() {
+        return ("fifo_open_stall", fifo_parts.join("; "));
+    }
+
     if let Some(edge) = edges.iter().find(|e| e.relation == "wait_child")
         && let Some(from) = by_pid.get(&edge.from_pid)
     {
@@ -1152,12 +1482,64 @@ fn stall_summary(
     ("none", String::new())
 }
 
+fn resolve_lock_holders(
+    waiter_pid: u32,
+    by_pid: &BTreeMap<u32, &BlockedProc>,
+    lock_ctx: &LockContext,
+) -> Vec<u32> {
+    let target_dev_ino = lock_ctx
+        .blocked_lock_inodes
+        .get(&waiter_pid)
+        .copied()
+        .or_else(|| {
+            lock_ctx
+                .locks
+                .iter()
+                .find(|l| l.waiting && l.owner_pid == Some(waiter_pid))
+                .map(|l| l.dev_ino)
+        });
+    let Some(dev_ino) = target_dev_ino else {
+        return Vec::new();
+    };
+    let mut holders = BTreeSet::new();
+    for entry in lock_ctx
+        .locks
+        .iter()
+        .filter(|l| !l.waiting && l.dev_ino == dev_ino)
+    {
+        if let Some(owner) = entry.owner_pid
+            && owner != waiter_pid
+            && by_pid.contains_key(&owner)
+        {
+            holders.insert(owner);
+            continue;
+        }
+        // Inherited FLOCK or OFDLCK (owner exited or owner == -1): match any
+        // other live descendant that holds the same open file inode.
+        let mut matched_descendant = false;
+        for (&pid, inos) in &lock_ctx.proc_open_inodes {
+            if pid != waiter_pid && inos.contains(&dev_ino) {
+                holders.insert(pid);
+                matched_descendant = true;
+            }
+        }
+        if !matched_descendant
+            && let Some(owner) = entry.owner_pid
+            && owner != waiter_pid
+        {
+            holders.insert(owner);
+        }
+    }
+    holders.into_iter().collect()
+}
+
 fn build_wait_edges(
     procs: &[BlockedProc],
     by_pid: &BTreeMap<u32, &BlockedProc>,
     held_map: &BTreeMap<u64, &'static str>,
     readers: &BTreeMap<u64, Vec<u32>>,
     writers: &BTreeMap<u64, Vec<u32>>,
+    lock_ctx: &LockContext,
 ) -> Vec<WaitEdge> {
     let mut edges = Vec::new();
     for p in procs {
@@ -1195,6 +1577,34 @@ fn build_wait_edges(
                     });
                 }
             }
+        }
+        if is_lock_blocked(p) {
+            let holders = resolve_lock_holders(p.pid, by_pid, lock_ctx);
+            if holders.is_empty() {
+                edges.push(WaitEdge {
+                    from_pid: p.pid,
+                    to_pid: None,
+                    relation: String::from("lock_wait"),
+                    pipe_inode: None,
+                });
+            } else {
+                for holder in holders {
+                    edges.push(WaitEdge {
+                        from_pid: p.pid,
+                        to_pid: Some(holder),
+                        relation: String::from("lock_wait"),
+                        pipe_inode: None,
+                    });
+                }
+            }
+        }
+        if is_fifo_open_blocked(p) {
+            edges.push(WaitEdge {
+                from_pid: p.pid,
+                to_pid: None,
+                relation: String::from("fifo_open_wait"),
+                pipe_inode: None,
+            });
         }
         if is_wait_blocked(p) {
             if let Some(target) = p.wait_target_pid
@@ -1259,7 +1669,8 @@ fn find_pipe_cycle(edges: &[WaitEdge]) -> Option<Vec<WaitEdge>> {
 fn format_cycle_summary(cycle: &[WaitEdge], by_pid: &BTreeMap<u32, &BlockedProc>) -> String {
     let mut parts = Vec::new();
     for e in cycle {
-        let from_name = by_pid.get(&e.from_pid).map_or("?", |p| p.comm.as_str());
+        let from_proc = by_pid.get(&e.from_pid).copied();
+        let from_name = from_proc.map_or("?", |p| p.comm.as_str());
         let to_desc = e.to_pid.map_or_else(
             || String::from("subreap"),
             |to| {
@@ -1268,17 +1679,26 @@ fn format_cycle_summary(cycle: &[WaitEdge], by_pid: &BTreeMap<u32, &BlockedProc>
             },
         );
         match (e.relation.as_str(), e.pipe_inode) {
-            ("pipe_write_blocked", Some(ino)) => parts.push(format!(
-                "pid {} ({from_name}) blocked in write on pipe:[{ino}] (read end held by {to_desc})",
-                e.from_pid
-            )),
-            ("pipe_read_blocked", Some(ino)) => parts.push(format!(
-                "pid {} ({from_name}) blocked in read on pipe:[{ino}] (write end held by {to_desc})",
-                e.from_pid
-            )),
+            ("pipe_write_blocked", Some(ino)) => {
+                let sc = from_proc
+                    .and_then(|p| p.syscall.as_deref())
+                    .unwrap_or("write");
+                parts.push(format!(
+                    "pid {} ({from_name}) blocked in {sc} on pipe:[{ino}] (read end held by {to_desc})",
+                    e.from_pid
+                ));
+            }
+            ("pipe_read_blocked", Some(ino)) => {
+                let sc = from_proc
+                    .and_then(|p| p.syscall.as_deref())
+                    .unwrap_or("read");
+                parts.push(format!(
+                    "pid {} ({from_name}) blocked in {sc} on pipe:[{ino}] (write end held by {to_desc})",
+                    e.from_pid
+                ));
+            }
             ("wait_child", _) => {
-                let sc = by_pid
-                    .get(&e.from_pid)
+                let sc = from_proc
                     .and_then(|p| p.syscall.as_deref())
                     .unwrap_or("wait");
                 parts.push(format!(
@@ -1286,7 +1706,10 @@ fn format_cycle_summary(cycle: &[WaitEdge], by_pid: &BTreeMap<u32, &BlockedProc>
                     e.from_pid
                 ));
             }
-            (rel, _) => parts.push(format!("pid {} ({from_name}) {rel} -> {to_desc}", e.from_pid)),
+            (rel, _) => parts.push(format!(
+                "pid {} ({from_name}) {rel} -> {to_desc}",
+                e.from_pid
+            )),
         }
     }
     parts.join("; ")
@@ -1589,10 +2012,11 @@ mod tests {
 
     #[test]
     fn autopsy_distinguishes_wait_only_and_mutual_pipe_dependencies() {
-        let mut parent = snapshot_blocked_proc(&p(u32::MAX, 1));
+        let empty = InheritedFds::default();
+        let mut parent = snapshot_blocked_proc(&p(u32::MAX, 1), &empty);
         parent.pid = 10;
         parent.syscall = Some("wait4".into());
-        let mut child = snapshot_blocked_proc(&p(u32::MAX, 10));
+        let mut child = snapshot_blocked_proc(&p(u32::MAX, 10), &empty);
         child.pid = 11;
         assert_eq!(
             analyze_deadlock(&[parent.clone(), child.clone()], &[]).kind,
@@ -1662,5 +2086,171 @@ mod tests {
             .status()
             .unwrap();
         shell.wait().unwrap();
+    }
+
+    #[test]
+    fn decodes_v02_syscalls_and_wires_vmsplice_and_tee() {
+        let cases: &[(i64, i64, &str)] = &[
+            (278, 75, "vmsplice"),
+            (276, 77, "tee"),
+            (73, 32, "flock"),
+            (72, 25, "fcntl"),
+            (257, 56, "openat"),
+            (288, 242, "accept4"),
+            (42, 203, "connect"),
+            (45, 207, "recvfrom"),
+            (441, 441, "epoll_pwait2"),
+            (426, 426, "io_uring_enter"),
+        ];
+        for &(x86, arm, expected) in cases {
+            assert_eq!(
+                decode_syscall_x86_64(x86, Some(3), Some(4), Some(5)).name,
+                expected,
+                "x86_64 nr {x86}"
+            );
+            assert_eq!(
+                decode_syscall_aarch64(arm, Some(3), Some(4), Some(5)).name,
+                expected,
+                "aarch64 nr {arm}"
+            );
+            let nr = if cfg!(target_arch = "aarch64") {
+                arm
+            } else {
+                x86
+            };
+            let sc = parse_syscall(&format!("{nr} 0x3 0x4 0x5 0x0")).unwrap();
+            assert_eq!(sc.name, expected, "nr {nr}");
+        }
+
+        // `vmsplice(fd=3)` and `tee(fd_in=3, fd_out=4)` resolve pipe write blocks.
+        let vmsplice_nr = if cfg!(target_arch = "aarch64") {
+            75
+        } else {
+            278
+        };
+        let vm = parse_syscall(&format!("{vmsplice_nr} 0x3 0x1000 0x1 0x0")).unwrap();
+        let fds = BTreeMap::from([(3, (90001, PipeEnd::Write))]);
+        assert_eq!(
+            resolve_blocked_pipe(Some(&vm), "pipe_wait_writable", &fds),
+            Some(90001)
+        );
+        let tee_nr = if cfg!(target_arch = "aarch64") {
+            77
+        } else {
+            276
+        };
+        let tee = parse_syscall(&format!("{tee_nr} 0x3 0x4 0x1000 0x0")).unwrap();
+        let tee_fds = BTreeMap::from([(3, (90002, PipeEnd::Read)), (4, (90003, PipeEnd::Write))]);
+        assert_eq!(
+            resolve_blocked_pipe(Some(&tee), "pipe_wait_writable", &tee_fds),
+            Some(90003)
+        );
+        assert_eq!(
+            resolve_blocked_pipe(Some(&tee), "pipe_wait_readable", &tee_fds),
+            Some(90002)
+        );
+    }
+
+    fn blocked_fixture(pid: u32, parent: u32, comm: &str, sc: &str, wchan: &str) -> BlockedProc {
+        BlockedProc {
+            starttime: 1,
+            pid,
+            ppid: parent,
+            comm: comm.into(),
+            state: 'S',
+            syscall: Some(sc.into()),
+            syscall_fd: None,
+            wait_target_pid: None,
+            blocked_pipe_inode: None,
+            wchan: wchan.into(),
+            pipe_read_inodes: vec![],
+            pipe_write_inodes: vec![],
+        }
+    }
+
+    #[test]
+    fn flock_contention_takes_priority_over_wait_stall() {
+        let locks_text = "\
+1: FLOCK  ADVISORY  WRITE 100 00:2e:55555 0 EOF
+1: -> FLOCK  ADVISORY  WRITE 101 00:2e:55555 0 EOF
+2: OFDLCK ADVISORY  WRITE -1 00:2e:66666 0 EOF
+";
+        let entries = parse_all_proc_locks(locks_text);
+        assert_eq!(entries.len(), 3);
+        assert!(!entries[0].waiting && entries[0].owner_pid == Some(100));
+        assert!(entries[1].waiting && entries[1].owner_pid == Some(101));
+        assert!(!entries[2].waiting && entries[2].owner_pid.is_none());
+
+        let mut parent = blocked_fixture(99, 1, "sh", "wait4", "do_wait");
+        parent.wait_target_pid = Some(101);
+        let holder = blocked_fixture(100, 99, "flock", "wait4", "do_wait");
+        let mut waiter = blocked_fixture(101, 99, "flock", "flock", "locks_lock_inode_wait");
+        waiter.syscall_fd = Some(3);
+        let ctx = LockContext {
+            locks: entries,
+            blocked_lock_inodes: BTreeMap::from([(101, (0, 0x2e, 55555))]),
+            proc_open_inodes: BTreeMap::new(),
+        };
+        let autopsy = analyze_deadlock_with_locks(&[parent, holder, waiter], &[], &ctx);
+        assert!(autopsy.detected);
+        assert_eq!(autopsy.kind, "lock_contention");
+        assert!(
+            autopsy
+                .summary
+                .contains("pid 101 (flock) blocked on flock held by pid 100 (flock)"),
+            "{}",
+            autopsy.summary
+        );
+        assert!(
+            autopsy
+                .edges
+                .iter()
+                .any(|e| e.from_pid == 101 && e.to_pid == Some(100) && e.relation == "lock_wait")
+        );
+    }
+
+    #[test]
+    fn inherited_ofd_lock_and_fifo_open_are_diagnosed() {
+        let parent = blocked_fixture(99, 1, "sh", "wait4", "do_wait");
+        let ofd_holder = blocked_fixture(200, 99, "sleep", "clock_nanosleep", "hrtimer_nanosleep");
+        let mut ofd_waiter = blocked_fixture(201, 99, "worker", "fcntl", "posix_lock_inode_wait");
+        ofd_waiter.syscall_fd = Some(4);
+        let ofd_ctx = LockContext {
+            locks: parse_all_proc_locks("2: OFDLCK ADVISORY WRITE -1 00:2e:66666 0 EOF\n"),
+            blocked_lock_inodes: BTreeMap::from([(201, (0, 0x2e, 66666))]),
+            proc_open_inodes: BTreeMap::from([(200, BTreeSet::from([(0, 0x2e, 66666)]))]),
+        };
+        let ofd_autopsy =
+            analyze_deadlock_with_locks(&[parent.clone(), ofd_holder, ofd_waiter], &[], &ofd_ctx);
+        assert_eq!(ofd_autopsy.kind, "lock_contention");
+        assert!(
+            ofd_autopsy
+                .summary
+                .contains("pid 201 (worker) blocked on fcntl lock held by pid 200 (sleep)"),
+            "{}",
+            ofd_autopsy.summary
+        );
+
+        let fifo_waiter = blocked_fixture(301, 99, "cat", "openat", "wait_for_partner");
+        let fifo_autopsy = analyze_deadlock(&[parent, fifo_waiter], &[]);
+        assert!(fifo_autopsy.detected);
+        assert_eq!(fifo_autopsy.kind, "fifo_open_stall");
+        assert!(fifo_autopsy.summary.contains("FIFO open with no peer"));
+    }
+
+    #[test]
+    fn inherited_fds_filters_extra_targets_and_distinguishes_anon_inode_numbers() {
+        let mut inh = InheritedFds::default();
+        inh.extra_targets.insert("socket:[1001]".into());
+        inh.extra_targets.insert("/dev/dri/renderD128".into());
+        inh.extra_anon_fds
+            .insert((17, "anon_inode:[eventpoll]".into()));
+        let dummy = Path::new("/nonexistent");
+        assert!(!inh.is_inherited_extra(Some(1), dummy, "socket:[1001]"));
+        assert!(inh.is_inherited_extra(Some(4), dummy, "socket:[1001]"));
+        assert!(inh.is_inherited_extra(Some(46), dummy, "/dev/dri/renderD128"));
+        assert!(!inh.is_inherited_extra(Some(5), dummy, "socket:[9999]"));
+        assert!(inh.is_inherited_extra(Some(17), dummy, "anon_inode:[eventpoll]"));
+        assert!(!inh.is_inherited_extra(Some(4), dummy, "anon_inode:[eventpoll]"));
     }
 }

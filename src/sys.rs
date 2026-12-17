@@ -10,7 +10,7 @@
     reason = "raw prctl, waitpid, kill, fcntl, sigaction and pidfd calls; there is no safe std interface for them"
 )]
 
-use std::ffi::{c_int, c_long, c_ulong, c_void};
+use std::ffi::{CStr, c_int, c_long, c_ulong, c_void};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
@@ -23,10 +23,12 @@ pub(crate) const SIGTERM: i32 = 15;
 pub(crate) const SIGCONT: i32 = 18;
 const SIGCHLD: c_int = 17;
 
+const PR_SET_NAME: c_int = 15;
 const PR_SET_CHILD_SUBREAPER: c_int = 36;
 const PR_GET_CHILD_SUBREAPER: c_int = 37;
 const F_SETPIPE_SZ: c_int = 1031;
 const F_GETPIPE_SZ: c_int = 1032;
+const LOCK_EX: c_int = 2;
 const WNOHANG: c_int = 1;
 const ECHILD: i32 = 10;
 const EINTR: i32 = 4;
@@ -55,10 +57,11 @@ struct SigAction {
 }
 
 // SAFETY: these are the C library's own declarations (`prctl(2)`,
-// `waitpid(2)`, `kill(2)`, `fcntl(2)`, `sigaction(2)`, `write(2)` and
-// `syscall(2)`); every call site below passes the argument types and counts
-// those functions document. `syscall` is variadic and reads each argument as a
-// `long`, so its call sites pass nothing else.
+// `waitpid(2)`, `kill(2)`, `fcntl(2)`, `sigaction(2)`, `write(2)`,
+// `setsid(2)`, `close(2)`, `flock(2)` and `syscall(2)`); every call site
+// below passes the argument types and counts those functions document.
+// `syscall` is variadic and reads each argument as a `long`, so its call
+// sites pass nothing else.
 unsafe extern "C" {
     fn prctl(option: c_int, ...) -> c_int;
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
@@ -66,6 +69,9 @@ unsafe extern "C" {
     fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn sigaction(signum: c_int, act: *const SigAction, old: *mut SigAction) -> c_int;
     fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+    fn setsid() -> c_int;
+    fn close(fd: c_int) -> c_int;
+    fn flock(fd: c_int, operation: c_int) -> c_int;
     fn syscall(number: c_long, ...) -> c_long;
 }
 
@@ -409,6 +415,74 @@ pub(crate) fn bind_child_to_cgroup(cmd: &mut Command, procs_fd: OwnedFd) {
     // allocating nothing and acquiring no locks.
     unsafe {
         cmd.pre_exec(move || write_cgroup_zero(procs_fd.as_raw_fd()));
+    }
+}
+
+/// Calls `setsid(2)` inside the fork child before `exec` so the child starts a
+/// new session detached from any controlling terminal. Used by `subreap demo`.
+pub(crate) fn pre_exec_setsid(cmd: &mut Command) {
+    // SAFETY: `pre_exec` runs after `fork` and before `exec`. It invokes only
+    // the POSIX async-signal-safe `setsid(2)` syscall with no allocations or
+    // locks.
+    unsafe {
+        cmd.pre_exec(|| {
+            // SAFETY: `setsid(2)` takes no arguments and touches no memory.
+            if setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Closes standard input, output, and error (fds 0, 1, and 2). Used only by
+/// the self-contained `subreap demo` orphan worker immediately before sleeping.
+pub(crate) fn close_stdio() {
+    for fd in 0..=2 {
+        // SAFETY: `close(2)` takes a plain descriptor integer and touches no
+        // Rust memory; the demo worker does no stdio I/O afterwards.
+        unsafe {
+            let _ = close(fd);
+        }
+    }
+}
+
+/// Acquires an exclusive advisory `flock(2)` on `fd`, retrying on `EINTR`.
+pub(crate) fn flock_exclusive(fd: &impl AsRawFd) -> io::Result<()> {
+    let raw = fd.as_raw_fd();
+    loop {
+        // SAFETY: `flock(2)` takes a live open file descriptor borrowed from
+        // `fd` and the `LOCK_EX` flag integer; it touches no caller memory.
+        let rc = unsafe { flock(raw, LOCK_EX) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(EINTR) {
+            return Err(err);
+        }
+    }
+}
+
+/// Sets the calling thread's kernel `comm` name (`PR_SET_NAME`, truncated to
+/// 15 bytes by the kernel).
+pub(crate) fn set_process_name(name: &CStr) -> io::Result<()> {
+    // SAFETY: `PR_SET_NAME` reads a NUL-terminated C string pointer from its
+    // second argument; `name` is a valid live `CStr` for the duration of the
+    // call and the remaining arguments are zeroed.
+    let rc = unsafe {
+        prctl(
+            PR_SET_NAME,
+            name.as_ptr(),
+            0 as c_ulong,
+            0 as c_ulong,
+            0 as c_ulong,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
     }
 }
 

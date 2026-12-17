@@ -1,8 +1,10 @@
 //! What a run found, and how it is told to the person, to a script, to a
 //! versioned JSON report file, or to a `thulite-evidence-v1` envelope.
 
+use crate::cli::ExitMode;
 use crate::json;
 use std::fmt::Write as _;
+use std::io::IsTerminal;
 
 /// Exit code: the command succeeded but left a live or zombie descendant.
 pub(crate) const EXIT_LEAK: u8 = 64;
@@ -94,12 +96,18 @@ impl ResourceDetails {
 
 /// Safe aggregate held-resource forensics for a live survivor, inspected
 /// before signalling/killing.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent boolean resource flags"
+)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ResourceForensics {
     pub(crate) stdio_closed: bool,
+    pub(crate) stdio_dev_null: bool,
     pub(crate) rss_kib: Option<u64>,
     pub(crate) listening_ports: Vec<String>,
     pub(crate) open_fds: usize,
+    pub(crate) inherited_fds: usize,
     pub(crate) open_sockets: usize,
     pub(crate) open_locks: usize,
     pub(crate) flock_locks: usize,
@@ -126,6 +134,18 @@ pub(crate) struct BlockedProc {
     pub(crate) wchan: String,
     pub(crate) pipe_read_inodes: Vec<u64>,
     pub(crate) pipe_write_inodes: Vec<u64>,
+}
+
+impl BlockedProc {
+    /// True if this process is merely sleeping on a timer (`nanosleep` /
+    /// `clock_nanosleep`), rather than blocked on I/O, a child wait, or a lock.
+    pub(crate) fn is_timer_sleep(&self) -> bool {
+        self.blocked_pipe_inode.is_none()
+            && (matches!(
+                self.syscall.as_deref(),
+                Some("clock_nanosleep" | "nanosleep")
+            ) || self.wchan.contains("hrtimer_nanosleep"))
+    }
 }
 
 /// Directed wait-for edge in the deadlock autopsy graph.
@@ -199,7 +219,7 @@ pub(crate) struct Leak {
 /// Formatting switches for human stderr output.
 #[allow(
     clippy::struct_excessive_bools,
-    reason = "four independent output presentation flags"
+    reason = "five independent output presentation flags"
 )]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RenderOptions {
@@ -207,6 +227,19 @@ pub(crate) struct RenderOptions {
     pub(crate) resources: bool,
     pub(crate) show_resources: bool,
     pub(crate) timeline: bool,
+    pub(crate) color: bool,
+}
+
+/// True when stderr is an interactive terminal and `NO_COLOR` / `TERM=dumb`
+/// are not set.
+pub(crate) fn stderr_wants_color() -> bool {
+    if std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()) {
+        return false;
+    }
+    if std::env::var_os("TERM").is_some_and(|v| v == "dumb") {
+        return false;
+    }
+    std::io::stderr().is_terminal()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -217,6 +250,7 @@ pub(crate) struct Report {
     pub(crate) command_signal: Option<i32>,
     pub(crate) timed_out: bool,
     pub(crate) timeout_ms: Option<u64>,
+    pub(crate) exit_mode: ExitMode,
     pub(crate) reaped: usize,
     pub(crate) killed: usize,
     /// Live descendants still running when subreap exits.
@@ -246,10 +280,9 @@ impl Report {
             .count()
     }
 
-    /// The process exit code: a timeout is 65; a failed command keeps its own
-    /// code (128 plus the signal if a signal ended it); a command that
-    /// succeeded but left something behind is 64; otherwise 0.
-    pub(crate) fn exit_code(&self) -> u8 {
+    /// Raw `compat` exit code: timeout 65, signal `128 + sig`, clean 0, leak 64,
+    /// or the command's own code.
+    fn compat_exit_code(&self) -> u8 {
         if self.timed_out {
             return EXIT_TIMEOUT;
         }
@@ -261,6 +294,17 @@ impl Report {
             Some(0) => EXIT_LEAK,
             Some(code) => u8::try_from(code).unwrap_or(1),
             None => 1,
+        }
+    }
+
+    /// The process exit code according to `self.exit_mode`:
+    /// - `compat` (default): 0 clean, 64 leak, 65 timeout, or command's own code.
+    /// - `thulite`: 0 clean, 1 leak/timeout/command failure (2 is reserved for setup).
+    pub(crate) fn exit_code(&self) -> u8 {
+        let code = self.compat_exit_code();
+        match self.exit_mode {
+            ExitMode::Compat => code,
+            ExitMode::Thulite => u8::from(code != 0),
         }
     }
 
@@ -384,24 +428,26 @@ impl Report {
     /// `wchan`, and opt-in resource paths) has controls escaped.
     pub(crate) fn human(&self, opts: RenderOptions) -> String {
         let mut o = String::new();
+        let pfx = paint(opts.color, "2", "subreap:");
         if self.timed_out {
             let limit = self
                 .timeout_ms
                 .map_or_else(String::new, |ms| format!(" ({ms} ms)"));
+            let tag = paint(opts.color, "1;31", "TIMEOUT:");
             writeln!(
                 o,
-                "subreap: TIMEOUT: the command did not finish within the limit{limit}; killed {} process(es), reaped {}, {} survivor(s) still running; {} ms",
+                "{pfx} {tag} the command did not finish within the limit{limit}; killed {} process(es), reaped {}, {} survivor(s) still running; {} ms",
                 self.killed, self.reaped, self.survivors, self.elapsed_ms
             )
             .ok();
             if let Some(autopsy) = &self.deadlock_autopsy {
-                write_human_autopsy(&mut o, autopsy);
+                write_human_autopsy(&mut o, autopsy, opts.color);
             }
             if let Some(cg) = &self.cgroup {
-                write_human_cgroup(&mut o, cg);
+                write_human_cgroup(&mut o, cg, opts.color);
             }
             if opts.timeline {
-                write_human_timeline(&mut o, &self.timeline);
+                write_human_timeline(&mut o, &self.timeline, opts.color);
             }
             return o;
         }
@@ -416,21 +462,22 @@ impl Report {
             format!("; ignored {} zombie(s)", self.ignored_zombies)
         };
         if self.leaks.is_empty() {
+            let clean = paint(opts.color, "32", "no leaked processes");
             writeln!(
                 o,
-                "subreap: command {ended}; no leaked processes{ignored}; {} ms",
+                "{pfx} command {ended}; {clean}{ignored}; {} ms",
                 self.elapsed_ms
             )
             .ok();
         } else {
             let verdict = if self.command_exit == Some(0) && self.command_signal.is_none() {
-                "LEAK: "
+                format!("{} ", paint(opts.color, "1;31", "LEAK:"))
             } else {
-                ""
+                String::new()
             };
             writeln!(
                 o,
-                "subreap: {verdict}command {ended} and left {} live and {} zombie descendant(s); reaped {}, killed {}, {} still running{ignored}; {} ms",
+                "{pfx} {verdict}command {ended} and left {} live and {} zombie descendant(s); reaped {}, killed {}, {} still running{ignored}; {} ms",
                 self.leaked_live(),
                 self.leaked_zombies(),
                 self.reaped,
@@ -442,27 +489,64 @@ impl Report {
             for l in &self.leaks {
                 write_human_leak(&mut o, l, opts);
             }
+            if !self.cleanup_requested && self.survivors > 0 {
+                let mut surviving_pids: Vec<String> = self
+                    .leaks
+                    .iter()
+                    .filter(|l| {
+                        l.state == State::Live
+                            && (self.live_after.contains(&(l.pid, l.starttime))
+                                || (self.live_after.is_empty()
+                                    && !l.terminated
+                                    && l.wait_status.is_none()))
+                    })
+                    .map(|l| l.pid.to_string())
+                    .collect();
+                surviving_pids.dedup();
+                if !surviving_pids.is_empty() {
+                    let hint = paint(opts.color, "33", "hint:");
+                    writeln!(
+                        o,
+                        "{pfx} {hint} rerun with --kill-orphans, or: kill {}",
+                        surviving_pids.join(" ")
+                    )
+                    .ok();
+                }
+            }
         }
         if let Some(cg) = &self.cgroup {
-            write_human_cgroup(&mut o, cg);
+            write_human_cgroup(&mut o, cg, opts.color);
         }
         if opts.timeline {
-            write_human_timeline(&mut o, &self.timeline);
+            write_human_timeline(&mut o, &self.timeline, opts.color);
         }
         o
     }
 }
 
+fn paint(color: bool, code: &str, text: &str) -> String {
+    if color {
+        format!("\x1b[{code}m{text}\x1b[0m")
+    } else {
+        text.to_owned()
+    }
+}
+
 fn write_human_leak(o: &mut String, l: &Leak, opts: RenderOptions) {
+    let pfx = paint(opts.color, "2", "subreap:");
     let safe_comm = escape_controls(&l.comm);
     let mut fate = String::new();
     if let Some(s) = &l.wait_status {
-        write!(fate, " [reaped: {}]", escape_human(s)).ok();
+        let inner = format!("[reaped: {}]", escape_human(s));
+        write!(fate, " {}", paint(opts.color, "2", &inner)).ok();
     } else if l.terminated {
-        fate.push_str(" [signalled]");
+        write!(fate, " {}", paint(opts.color, "2", "[signalled]")).ok();
     }
     let test_tag = match &l.attributed_test {
-        Some(test) => format!(" [advisory test {}]", escape_controls(test)),
+        Some(test) => {
+            let inner = format!("[advisory test {}]", escape_controls(test));
+            format!(" {}", paint(opts.color, "36", &inner))
+        }
         None => String::new(),
     };
     let args = if opts.show_args {
@@ -483,12 +567,15 @@ fn write_human_leak(o: &mut String, l: &Leak, opts: RenderOptions) {
     } else {
         String::new()
     };
+    let state_word = if l.state == State::Live {
+        paint(opts.color, "33", l.state.word())
+    } else {
+        paint(opts.color, "2", l.state.word())
+    };
     writeln!(
         o,
-        "subreap:   {} pid {} ppid {} comm {safe_comm}{test_tag}{res_tag}{args}{fate}",
-        l.state.word(),
-        l.pid,
-        l.ppid,
+        "{pfx}   {state_word} pid {} ppid {} comm {safe_comm}{test_tag}{res_tag}{args}{fate}",
+        l.pid, l.ppid,
     )
     .ok();
     if opts.show_resources
@@ -512,7 +599,7 @@ fn write_human_leak(o: &mut String, l: &Leak, opts: RenderOptions) {
         if !details.locks.is_empty() {
             parts.push(format!("locks=[{}]", join_escaped(&details.locks)));
         }
-        writeln!(o, "subreap:     resources: {}", parts.join(" ")).ok();
+        writeln!(o, "{pfx}     resources: {}", parts.join(" ")).ok();
     }
 }
 
@@ -528,6 +615,8 @@ pub(crate) fn format_resource_summary(r: &ResourceForensics) -> String {
     let mut parts = Vec::new();
     if r.stdio_closed {
         parts.push(String::from("closed stdio"));
+    } else if r.stdio_dev_null {
+        parts.push(String::from("stdio -> /dev/null"));
     }
     if let Some(kib) = r.rss_kib {
         parts.push(format_rss_kib(kib));
@@ -571,7 +660,14 @@ pub(crate) fn format_resource_summary(r: &ResourceForensics) -> String {
             plural(r.deleted_files)
         ));
     }
-    parts.push(format!("{} open FDs", r.open_fds));
+    if r.inherited_fds > 0 {
+        parts.push(format!(
+            "{} open FDs (+{} inherited)",
+            r.open_fds, r.inherited_fds
+        ));
+    } else {
+        parts.push(format!("{} open FDs", r.open_fds));
+    }
     if !r.inspection_complete {
         parts.push(String::from("partial inspection"));
     }
@@ -613,19 +709,21 @@ fn format_bytes(bytes: u64) -> String {
     format!("{whole}.{frac} MiB")
 }
 
-fn write_human_autopsy(o: &mut String, a: &DeadlockAutopsy) {
+fn write_human_autopsy(o: &mut String, a: &DeadlockAutopsy, color: bool) {
+    let pfx = paint(color, "2", "subreap:");
     if a.detected {
+        let heading = format!("DEADLOCK AUTOPSY ({}):", escape_human(&a.kind));
         writeln!(
             o,
-            "subreap: DEADLOCK AUTOPSY ({}): {}",
-            escape_human(&a.kind),
+            "{pfx} {} {}",
+            paint(color, "1;31", &heading),
             escape_controls(&a.summary)
         )
         .ok();
     } else if !a.processes.is_empty() {
         writeln!(
             o,
-            "subreap: DEADLOCK AUTOPSY (none): no pipe/wait cycle detected across {} live descendant(s)",
+            "{pfx} DEADLOCK AUTOPSY (none): no pipe/wait cycle detected across {} live descendant(s)",
             a.processes.len()
         )
         .ok();
@@ -655,9 +753,16 @@ fn write_human_autopsy(o: &mut String, a: &DeadlockAutopsy) {
         } else {
             escape_human(&p.wchan)
         };
+        // Avoid falsely labeling timer-sleeping processes (`clock_nanosleep` /
+        // `nanosleep`) as "blocked" when a real pipe/lock/wait diagnosis exists.
+        let role = if a.detected && p.is_timer_sleep() {
+            paint(color, "2", "sleeping")
+        } else {
+            paint(color, "33", "blocked")
+        };
         writeln!(
             o,
-            "subreap:   blocked pid {} ppid {} comm {} state {} syscall {} wchan {wchan}{pipe_str}{held_str}",
+            "{pfx}   {role} pid {} ppid {} comm {} state {} syscall {} wchan {wchan}{pipe_str}{held_str}",
             p.pid,
             p.ppid,
             escape_controls(&p.comm),
@@ -668,15 +773,16 @@ fn write_human_autopsy(o: &mut String, a: &DeadlockAutopsy) {
     }
 }
 
-fn write_human_cgroup(o: &mut String, cg: &CgroupReport) {
+fn write_human_cgroup(o: &mut String, cg: &CgroupReport, color: bool) {
+    let pfx = paint(color, "2", "subreap:");
     if let Some(path) = &cg.leftover_cgroup_path {
-        writeln!(o, "subreap: leftover_cgroup_path={}", escape_human(path)).ok();
+        writeln!(o, "{pfx} leftover_cgroup_path={}", escape_human(path)).ok();
     }
     if !cg.active {
         if let Some(reason) = &cg.reason {
             writeln!(
                 o,
-                "subreap: cgroup ({}): inactive ({})",
+                "{pfx} cgroup ({}): inactive ({})",
                 escape_human(&cg.mode),
                 escape_human(reason)
             )
@@ -702,23 +808,25 @@ fn write_human_cgroup(o: &mut String, cg: &CgroupReport) {
     } else {
         parts.join(", ")
     };
-    writeln!(o, "subreap: cgroup ({}): {summary}", escape_human(&cg.mode)).ok();
+    writeln!(o, "{pfx} cgroup ({}): {summary}", escape_human(&cg.mode)).ok();
 }
 
-fn write_human_timeline(o: &mut String, events: &[TimelineEvent]) {
+fn write_human_timeline(o: &mut String, events: &[TimelineEvent], color: bool) {
     if events.is_empty() {
         return;
     }
+    let pfx = paint(color, "2", "subreap:");
     writeln!(
         o,
-        "subreap: timeline (observed supervisor transitions, not exhaustive fork tracing):"
+        "{pfx} timeline (observed supervisor transitions, not exhaustive fork tracing):"
     )
     .ok();
     for ev in events {
+        let stamp = format!("+{:>5} ms", ev.offset_ms);
         writeln!(
             o,
-            "subreap:   +{:>5} ms  {}",
-            ev.offset_ms,
+            "{pfx}   {}  {}",
+            paint(color, "2", &stamp),
             escape_controls(&ev.detail)
         )
         .ok();
@@ -761,16 +869,18 @@ fn push_leaks_json(o: &mut String, leaks: &[Leak], show_args: bool, show_resourc
 fn push_resources_json(o: &mut String, r: &ResourceForensics, show_resources: bool) {
     write!(
         o,
-        "{{\"stdio_closed\":{},\"rss_kib\":{},\"listening_ports\":",
+        "{{\"stdio_closed\":{},\"stdio_dev_null\":{},\"rss_kib\":{},\"listening_ports\":",
         r.stdio_closed,
+        r.stdio_dev_null,
         opt(r.rss_kib)
     )
     .ok();
     json::push_string_array(o, &r.listening_ports);
     write!(
         o,
-        ",\"open_fds\":{},\"open_sockets\":{},\"open_locks\":{},\"flock_locks\":{},\"deleted_files\":{},\"gpu_devices\":{},\"regular_files\":{},\"inspection_complete\":{}",
+        ",\"open_fds\":{},\"inherited_fds\":{},\"open_sockets\":{},\"open_locks\":{},\"flock_locks\":{},\"deleted_files\":{},\"gpu_devices\":{},\"regular_files\":{},\"inspection_complete\":{}",
         r.open_fds,
+        r.inherited_fds,
         r.open_sockets,
         r.open_locks,
         r.flock_locks,
@@ -908,6 +1018,7 @@ mod tests {
             resources: true,
             show_resources: false,
             timeline: false,
+            color: false,
         }
     }
 
@@ -1027,9 +1138,11 @@ mod tests {
         l.attributed_test = Some("suite::t\n::error::fake".into());
         l.resources = Some(ResourceForensics {
             stdio_closed: true,
+            stdio_dev_null: false,
             rss_kib: Some(14_541),
             listening_ports: vec!["127.0.0.1:51071".into()],
             open_fds: 3,
+            inherited_fds: 0,
             open_sockets: 1,
             open_locks: 1,
             flock_locks: 1,
@@ -1052,6 +1165,7 @@ mod tests {
             resources: true,
             show_resources: true,
             timeline: false,
+            color: false,
         };
         let h = r.human(opts);
         // Every output line must start with `subreap: `, never a forged `::error::` command.
@@ -1109,5 +1223,115 @@ mod tests {
         let v2 = r.report_v2_json(false, false);
         assert!(v2.starts_with("{\"schema_version\":2,"));
         assert!(v2.contains("\"timeline\":[{\"offset_ms\":0,"));
+    }
+
+    #[test]
+    fn thulite_exit_mode_maps_to_0_1_and_hint_appears_for_survivors() {
+        let mut r = Report {
+            command_exit: Some(0),
+            exit_mode: ExitMode::Thulite,
+            ..Report::default()
+        };
+        assert_eq!(r.exit_code(), 0);
+        r.leaks.push(leak(State::Live));
+        r.survivors = 1;
+        assert_eq!(r.exit_code(), 1);
+        let h = r.human(render(false));
+        assert!(
+            h.contains("subreap: hint: rerun with --kill-orphans, or: kill 7"),
+            "{h}"
+        );
+        // No hint once cleanup was requested.
+        r.cleanup_requested = true;
+        assert!(!r.human(render(false)).contains("hint:"));
+        r.command_exit = Some(7);
+        assert_eq!(r.exit_code(), 1);
+        r.timed_out = true;
+        assert_eq!(r.exit_code(), 1);
+    }
+
+    #[test]
+    fn dev_null_stdio_inherited_fds_sleeping_label_and_color_safety() {
+        let res = ResourceForensics {
+            stdio_closed: false,
+            stdio_dev_null: true,
+            rss_kib: Some(2048),
+            open_fds: 0,
+            inherited_fds: 58,
+            inspection_complete: true,
+            ..ResourceForensics::default()
+        };
+        let summary = format_resource_summary(&res);
+        assert_eq!(
+            summary,
+            "stdio -> /dev/null, 2.0 MiB RSS, 0 open FDs (+58 inherited)"
+        );
+
+        let r = Report {
+            timed_out: true,
+            timeout_ms: Some(500),
+            deadlock_autopsy: Some(DeadlockAutopsy {
+                detected: true,
+                kind: "lock_contention".into(),
+                summary: "pid 20 (flock) blocked on flock held by pid 10 (flock)".into(),
+                pipes: vec![],
+                processes: vec![
+                    BlockedProc {
+                        starttime: 1,
+                        pid: 11,
+                        ppid: 10,
+                        comm: "sleep".into(),
+                        state: 'S',
+                        syscall: Some("clock_nanosleep".into()),
+                        syscall_fd: None,
+                        wait_target_pid: None,
+                        blocked_pipe_inode: None,
+                        wchan: "hrtimer_nanosleep".into(),
+                        pipe_read_inodes: vec![],
+                        pipe_write_inodes: vec![],
+                    },
+                    BlockedProc {
+                        starttime: 1,
+                        pid: 20,
+                        ppid: 1,
+                        comm: "flock".into(),
+                        state: 'S',
+                        syscall: Some("flock".into()),
+                        syscall_fd: Some(3),
+                        wait_target_pid: None,
+                        blocked_pipe_inode: None,
+                        wchan: "locks_lock_inode_wait".into(),
+                        pipe_read_inodes: vec![],
+                        pipe_write_inodes: vec![],
+                    },
+                ],
+                edges: vec![WaitEdge {
+                    from_pid: 20,
+                    to_pid: Some(10),
+                    relation: "lock_wait".into(),
+                    pipe_inode: None,
+                }],
+            }),
+            ..Report::default()
+        };
+        let plain = r.human(render(false));
+        assert!(plain.contains("subreap:   sleeping pid 11"), "{plain}");
+        assert!(plain.contains("subreap:   blocked pid 20"), "{plain}");
+        assert!(!plain.contains('\x1b'));
+
+        // Colored output adds ANSI styling to our own labels while still escaping `/proc` ESC.
+        let mut evil = leak(State::Live);
+        evil.comm = "x\x1b[31m".into();
+        let colored = Report {
+            command_exit: Some(0),
+            leaks: vec![evil],
+            ..Report::default()
+        }
+        .human(RenderOptions {
+            color: true,
+            ..render(false)
+        });
+        assert!(colored.contains("\x1b[1;31mLEAK:\x1b[0m"));
+        assert!(colored.contains("comm x\\x1b[31m"));
     }
 }

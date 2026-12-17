@@ -24,7 +24,7 @@ impl Subject {
 
 fn policy(opts: &Options) -> String {
     let mut out = format!(
-        r#"{{"grace_ms":{},"kill_orphans":{},"kill_wait_ms":{},"ignore_zombies":{},"timeout_ms":{},"tiny_pipe":{},"pipe_delay_ms":{},"resources":{},"show_resources":{},"show_args":{},"cgroup":"{}","cgroup_root":"#,
+        r#"{{"grace_ms":{},"kill_orphans":{},"kill_wait_ms":{},"ignore_zombies":{},"timeout_ms":{},"tiny_pipe":{},"pipe_delay_ms":{},"resources":{},"show_resources":{},"include_inherited_fds":{},"show_args":{},"exit_mode":"{}","cgroup":"{}","cgroup_root":"#,
         opts.grace_ms,
         opts.kill_orphans,
         opts.kill_wait_ms,
@@ -35,7 +35,9 @@ fn policy(opts: &Options) -> String {
         opts.pipe_delay_ms,
         opts.resources,
         opts.show_resources,
+        opts.include_inherited_fds,
         opts.show_args,
+        opts.exit_mode.as_str(),
         opts.cgroup.as_str()
     );
     let root = opts
