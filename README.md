@@ -402,7 +402,8 @@ src/supervise.rs   run, wait, audit, deadlock autopsy, kill, drain, timeline
 src/procfs.rs      /proc process table, allowlisted env attribution, resources, deadlock graph
 src/cgroup.rs      optional delegated cgroup v2 subtree, peaks, cgroup.kill
 src/report.rs      escaped human summary, v1 stderr JSON and v2 report JSON
-src/html.rs        interactive offline process tree and wait graph
+src/html.rs        interactive offline process tree and wait graph (Thulite Vein theme)
+src/html_fonts.rs  embedded Latin variable WOFF2 Space Grotesk and JetBrains Mono (SIL OFL 1.1)
 src/evidence.rs    thulite-evidence-v1 receipt and subjects
 src/sha256.rs      SHA-256 digests for evidence subjects
 src/json.rs        JSON string/array serialization with control & bidi escaping

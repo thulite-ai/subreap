@@ -1660,7 +1660,7 @@ from pathlib import Path
 import json, sys, re, xml.etree.ElementTree as ET
 page = Path(sys.argv[1]).read_text()
 svgs = [ET.fromstring(s) for s in re.findall(r'<svg.*?</svg>', page, re.S)]
-assert len(svgs) == 3, len(svgs)
+assert len(svgs) == 4, len(svgs)
 for s in svgs:
     assert not s.findall('.//{*}script')
 mark = [s for s in svgs if s.attrib.get('aria-label') == 'thulite']
@@ -1722,7 +1722,7 @@ edges = [e for e in autopsy['edges'] if e['relation'] == 'pipe_write_blocked']
 assert [procs[e['to_pid']]['comm'] for e in edges] == ['sleep', 'bash']
 assert procs[edges[1]['to_pid']]['syscall'] == 'wait4'
 svgs = [ET.fromstring(s) for s in re.findall(r'<svg.*?</svg>', page, re.S)]
-assert len(svgs) == 4, len(svgs)
+assert len(svgs) == 5, len(svgs)
 for s in svgs:
     assert not s.findall('.//{*}script')
 tree, = [s for s in svgs if s.attrib.get('aria-label') == 'Observed processes']
@@ -1953,19 +1953,24 @@ fn subreap_demo_catches_and_cleans_up_closed_stdio_orphan_and_writes_html() {
         "{text}"
     );
     let page = fs::read_to_string(&html).expect("demo html");
+    assert!(page.contains("data:font/woff2;base64,"));
     assert!(page.contains(r#"viewBox="0 0 544 142""#));
     assert!(page.contains(r##"fill="#ff2e88""##));
+    assert!(page.contains(r#"<div class="verdict">"#));
     assert!(page.contains("demo-worker"));
     check_files(
-        r"
+        r#"
 from pathlib import Path
 import sys, re, xml.etree.ElementTree as ET
 page = Path(sys.argv[1]).read_text()
 svgs = [ET.fromstring(s) for s in re.findall(r'<svg.*?</svg>', page, re.S)]
-assert len(svgs) == 3
+assert len(svgs) == 4, len(svgs)
 for s in svgs:
     assert not s.findall('.//{*}script')
-",
+tree, = [s for s in svgs if s.attrib.get('aria-label') == 'Observed processes']
+sub_texts = [t.text or '' for t in tree.findall('.//{*}text[@class="sub"]')]
+assert any('127.0.0.1:' in t and '1 flock' in t and '2 FDs' in t and '…' not in t for t in sub_texts), sub_texts
+"#,
         &[&html],
     );
 }
@@ -2053,7 +2058,7 @@ from pathlib import Path
 import sys, re, xml.etree.ElementTree as ET
 page = Path(sys.argv[1]).read_text()
 svgs = [ET.fromstring(s) for s in re.findall(r'<svg.*?</svg>', page, re.S)]
-assert len(svgs) == 4
+assert len(svgs) == 5, len(svgs)
 graph, = [s for s in svgs if s.attrib.get('aria-label') == 'Wait dependencies']
 paths = [p.attrib.get('d', '') for p in graph.findall('.//{*}path')]
 assert any('C' in d for d in paths), paths

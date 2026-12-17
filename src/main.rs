@@ -22,6 +22,7 @@ mod cgroup;
 mod cli;
 mod evidence;
 mod html;
+mod html_fonts;
 mod json;
 #[cfg(all(
     target_os = "linux",
