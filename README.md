@@ -4,6 +4,8 @@ A test exits successfully. A worker still holds a port and a file lock. Subreap 
 
 [Download v0.2.0](https://github.com/thulite-ai/subreap/releases/tag/v0.2.0) · [crates.io](https://crates.io/crates/subreap) · Linux x86-64 and arm64
 
+**In this checkout · 0.2.1 candidate** · [Follow a held resource](#follow-a-held-resource). The download above is the last published version.
+
 ## First run
 
 Run this in the [v0.2.0 source tree](https://github.com/thulite-ai/subreap/tree/v0.2.0) with Rust installed.
@@ -125,7 +127,7 @@ One small binary, **zero external crates**, Rust, Linux only (`x86_64` and
 
 ## Follow a held resource
 
-In a development checkout, run `cargo run --locked --offline -- --timeout-ms 800 --kill-orphans --html lock.html -- sh examples/flock_contention.sh` on Linux. The example intentionally times out with exit 65.
+In the 0.2.1 source tree, run `cargo run --locked --offline -- --timeout-ms 800 --kill-orphans --html lock.html -- sh examples/flock_contention.sh` on Linux. The example intentionally times out with exit 65.
 
 Expand a file lock in **Resource timeline**. Follow the links to the holder and waiting process, then compare their signal and reap observations. Pipes, FIFOs and leaked listeners have the same view. A peer can be unresolved. Events are grouped by observed PID after the snapshot. The final count covers the whole run. The supervisor cannot determine the exact instant a resource was released.
 
