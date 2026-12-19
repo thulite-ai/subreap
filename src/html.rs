@@ -7,6 +7,8 @@
 //! Dynamic text is confined to escaped text nodes. Fragment IDs are numeric.
 //! Zero JavaScript, zero external requests, strict Content-Security-Policy.
 
+mod resources;
+
 use crate::cli::Options;
 use crate::html_fonts::{JETBRAINS_MONO_WOFF2_B64, SPACE_GROTESK_WOFF2_B64};
 use crate::report::{
@@ -79,7 +81,8 @@ html,body{
 .mark{display:block;height:22px;width:auto}
 .sep{width:1px;height:18px;background:var(--line-strong)}
 .product{font:500 0.8125rem/1 var(--font-mono);letter-spacing:.14em;text-transform:uppercase;color:var(--calcite-2)}
-.bar-links{display:flex;align-items:center;gap:20px}
+.bar-links{display:flex;flex-wrap:wrap;align-items:center;gap:0 20px}
+section[id],#timeline{scroll-margin-top:76px}
 .bar-links a{
   color:var(--hornblende);
   font:400 0.8125rem/1 var(--font-mono);
@@ -211,6 +214,17 @@ dd{margin:0;font:400 0.82rem/1.6 var(--font-mono);color:var(--calcite);white-spa
 #zoom:checked~.viewport .diagram{width:145%}
 #waits:checked~.viewport .child-wait{opacity:.18}
 summary{cursor:pointer;list-style:none;font:500 0.95rem/1.3 var(--font-sans);color:var(--calcite);display:flex;align-items:center;justify-content:space-between}
+#resources details{margin-top:10px;padding:12px 16px;background:var(--ink-0)}
+#resources summary{gap:12px;overflow-wrap:anywhere;line-height:1.5}
+#resources summary::after{content:"+";color:var(--calcite-2)}
+#resources details[open] summary::after{content:"−";color:var(--thulite)}
+#resources .pair{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:14px 0}
+#resources .pair div{font:400 13px/1.6 var(--font-mono);overflow-wrap:anywhere}
+#resources .pair b{display:block;font:500 13px/1.6 var(--font-sans);color:var(--hornblende)}
+#resources a{color:var(--calcite);text-underline-offset:4px;text-decoration-color:var(--thulite)}
+#resources li{list-style:none;position:relative}
+#resources li:before{content:"";position:absolute;left:-16px;top:12px;width:6px;height:6px;border-radius:50%;background:var(--thulite)}
+@media(max-width:520px){#resources .pair{grid-template-columns:1fr;gap:8px}}
 summary::-webkit-details-marker{display:none}
 summary span{font:400 0.78rem/1 var(--font-mono);color:var(--hornblende)}
 ol{padding-left:20px;margin:14px 0 0;border-top:1px solid var(--line);padding-top:12px}
@@ -241,6 +255,11 @@ footer{padding-bottom:52px}
 }
 @media (max-width:760px){
   .bar-inner,.top,main,footer{padding-inline:16px}
+  .bar{position:relative}
+  .bar-inner{flex-direction:column;align-items:flex-start;gap:2px;padding-top:14px}
+  .bar-links{gap:0 16px}
+  .bar-links a{display:flex;align-items:center;min-height:44px;letter-spacing:0}
+  section[id],#timeline,article{scroll-margin-top:12px}
   .top{padding-top:24px}
   section,details{padding:16px}
   dl{grid-template-columns:1fr;gap:2px}
@@ -414,7 +433,7 @@ fn cgroup_inline_label(r: &Report) -> String {
     }
 }
 
-fn header(out: &mut String, r: &Report) {
+fn header(out: &mut String, r: &Report, has_resources: bool) {
     let (title, lead, color) = if r.timed_out {
         (
             "Command timed out",
@@ -443,9 +462,13 @@ fn header(out: &mut String, r: &Report) {
     let cg_eyebrow = cgroup_inline_label(r);
     write!(
         out,
-        r##"<nav class="bar" aria-label="Thulite"><div class="bar-inner"><div class="brand">{WORDMARK}<span class="sep" aria-hidden="true"></span><span class="product">SUBREAP</span></div><div class="bar-links"><a href="#tree">Process tree</a>"##
+        r#"<nav class="bar" aria-label="Thulite"><div class="bar-inner"><div class="brand">{WORDMARK}<span class="sep" aria-hidden="true"></span><span class="product">SUBREAP</span></div><div class="bar-links">"#
     )
     .ok();
+    if has_resources {
+        out.push_str(r##"<a href="#resources">Resources</a>"##);
+    }
+    out.push_str(r##"<a href="#tree">Process tree</a>"##);
     if r.deadlock_autopsy.is_some() {
         out.push_str(r##"<a href="#autopsy">Wait graph</a>"##);
     }
@@ -1149,7 +1172,6 @@ fn graph(out: &mut String, a: &DeadlockAutopsy, nodes: &[Node<'_>]) {
 pub(crate) fn render(r: &Report, opts: &Options) -> String {
     let mut out = String::with_capacity(96 * 1024);
     push_head(&mut out);
-    header(&mut out, r);
     let name = opts.demo_label.clone().unwrap_or_else(|| {
         opts.command
             .first()
@@ -1169,6 +1191,10 @@ pub(crate) fn render(r: &Report, opts: &Options) -> String {
         }
     }
     nodes.extend(r.leaks.iter().map(|l| orphan(r, l, opts)));
+    let mut panels = String::new();
+    resources::render(&mut panels, r, &nodes);
+    header(&mut out, r, !panels.is_empty());
+    out.push_str(&panels);
     tree(&mut out, &nodes);
     if let Some(a) = &r.deadlock_autopsy {
         graph(&mut out, a, &nodes);

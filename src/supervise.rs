@@ -141,7 +141,12 @@ impl Tracker {
     }
 
     fn record(&mut self, event: &str, detail: String) {
+        self.record_for(None, event, detail);
+    }
+
+    fn record_for(&mut self, observed_pid: Option<u32>, event: &str, detail: String) {
         self.timeline.push(TimelineEvent {
+            observed_pid,
             offset_ms: elapsed_ms(self.started),
             event: event.to_owned(),
             detail,
@@ -156,7 +161,7 @@ impl Tracker {
                     let how = describe(status);
                     self.reaped = self.reaped.saturating_add(1);
                     self.statuses.insert(pid, how.clone());
-                    self.record("reaped", format!("reaped pid {pid} ({how})"));
+                    self.record_for(Some(pid), "reaped", format!("reaped pid {pid} ({how})"));
                 }
                 Reaped::NoneReady | Reaped::NoChildren => return Ok(()),
             }
@@ -179,7 +184,8 @@ impl Tracker {
                     let how = describe(status);
                     self.reaped = self.reaped.saturating_add(1);
                     self.statuses.insert(pid, how.clone());
-                    self.record(
+                    self.record_for(
+                        Some(pid),
                         "orphan_zombie_reaped",
                         format!("reaped adopted zombie pid {pid} ({}, {how})", p.comm),
                     );
@@ -269,7 +275,8 @@ impl Tracker {
         for p in targets {
             if self.signal_one(p, sigs) {
                 self.signalled.insert(p.ident());
-                self.record(
+                self.record_for(
+                    Some(p.pid),
                     "signal_sent",
                     format!("sent {label} to pid {} ({})", p.pid, p.comm),
                 );

@@ -2106,6 +2106,9 @@ fn examples_flock_contention_diagnoses_lock_contention_and_marks_sleep_as_sleepi
     let page = fs::read_to_string(&html).expect("lock html");
     assert!(page.contains("lock_contention"));
     assert!(page.contains("lock-dependency"));
+    assert!(page.contains(r##"href="#resources""##));
+    assert!(page.contains("Resource timeline") && page.contains("Waiting process"));
+    assert!(page.contains("Lock holder") && page.contains("Resource snapshot"));
     assert!(page.contains(r#"class="node sleeping""#));
 }
 

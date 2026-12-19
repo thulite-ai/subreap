@@ -172,6 +172,8 @@ pub(crate) struct DeadlockAutopsy {
 /// command launch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TimelineEvent {
+    /// Structured attribution used for the local HTML view only.
+    pub(crate) observed_pid: Option<u32>,
     pub(crate) offset_ms: u64,
     pub(crate) event: String,
     pub(crate) detail: String,
@@ -1214,6 +1216,7 @@ mod tests {
             command_exit: Some(0),
             elapsed_ms: 12,
             timeline: vec![TimelineEvent {
+                observed_pid: None,
                 offset_ms: 0,
                 event: "started".into(),
                 detail: "command started (pid 42)".into(),

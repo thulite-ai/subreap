@@ -123,6 +123,12 @@ snapshot cannot prove a wait would last forever.
 One small binary, **zero external crates**, Rust, Linux only (`x86_64` and
 `aarch64`). Works on Rust, Python, Go, Node, shell, or any other test command.
 
+## Follow a held resource
+
+In a development checkout, run `cargo run --locked --offline -- --timeout-ms 800 --kill-orphans --html lock.html -- sh examples/flock_contention.sh` on Linux. The example intentionally times out with exit 65.
+
+Expand a file lock in **Resource timeline**. Follow the links to the holder and waiting process, then compare their signal and reap observations. Pipes, FIFOs and leaked listeners have the same view. A peer can be unresolved. Events are grouped by observed PID after the snapshot. The final count covers the whole run. The supervisor cannot determine the exact instant a resource was released.
+
 ## The blind spot it exists for
 
 A test runner that finds out a test left something running by watching its
