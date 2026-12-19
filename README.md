@@ -2,13 +2,13 @@
 
 A test exits successfully. A worker still holds a port and a file lock. Subreap catches the leftover process even after it closes all three standard streams.
 
-[Download v0.2.0](https://github.com/thulite-ai/subreap/releases/tag/v0.2.0) · [crates.io](https://crates.io/crates/subreap) · Linux x86-64 and arm64
+[Download v0.2.1](https://github.com/thulite-ai/subreap/releases/tag/v0.2.1) · [crates.io](https://crates.io/crates/subreap) · Linux x86-64 and arm64
 
-**In this checkout · 0.2.1 candidate** · [Follow a held resource](#follow-a-held-resource). The download above is the last published version.
+**New in 0.2.1** · [Follow a held resource](#follow-a-held-resource)
 
 ## First run
 
-Run this in the [v0.2.0 source tree](https://github.com/thulite-ai/subreap/tree/v0.2.0) with Rust installed.
+Run this in the [v0.2.1 source tree](https://github.com/thulite-ai/subreap/tree/v0.2.1) with Rust installed.
 
 ```sh
 cargo run --release --locked --offline -- demo --html leak.html
@@ -192,7 +192,7 @@ from `$GITHUB_ACTION_PATH`. It also emits `::error` workflow annotations on
 leaks, timeouts, or failures:
 
 ```yaml
-- uses: thulite-ai/subreap@v0.2.0
+- uses: thulite-ai/subreap@v0.2.1
   with:
     command: cargo nextest run
     kill-orphans: 'true'
