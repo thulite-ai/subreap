@@ -1,4 +1,4 @@
-<h1 align="center"><img src="docs/assets/readme-hero-subreap-1600x500.png" alt="subreap: no leaked orphans, no silent hangs" width="800"></h1>
+<h1 align="center"><img src="docs/assets/first-run.svg" alt="subreap · What outlived the command? One run in milliseconds. The command exited at 6. The supervisor detected a worker at 29 and reaped it at 39." width="900"></h1>
 
 A test exits successfully. A worker still holds a port and a file lock. Subreap catches the leftover process even after it closes all three standard streams.
 
