@@ -1,5 +1,23 @@
 <h1 align="center"><img src="docs/assets/readme-hero-subreap-1600x500.png" alt="subreap: no leaked orphans, no silent hangs" width="800"></h1>
 
+A test exits successfully. A worker still holds a port and a file lock. Subreap catches the leftover process even after it closes all three standard streams.
+
+[Download v0.2.0](https://github.com/thulite-ai/subreap/releases/tag/v0.2.0) · [crates.io](https://crates.io/crates/subreap) · Linux x86-64 and arm64
+
+## First run
+
+Run this in the [v0.2.0 source tree](https://github.com/thulite-ai/subreap/tree/v0.2.0) with Rust installed.
+
+```sh
+cargo run --release --locked --offline -- demo --html leak.html
+```
+
+**Expected exit 0.** Open `leak.html` and find `demo-worker`. The demo creates one leak and cleans it up. The recorded command exits 0, the audit records 64 and the demo itself succeeds.
+
+For a real command, the default mode returns 64 for a leak and 65 for a timeout. Use `--exit-mode thulite` for the 0/1/2 convention. Read the report to distinguish a leak from the child’s own exit code.
+
+## Investigate a leak
+
 Run any command as a Linux subreaper (`PR_SET_CHILD_SUBREAPER`) and fail it
 when it leaves a process behind — even one that double-forked, called `setsid`,
 and closed stdin, stdout, and stderr. See advisory test names for live
@@ -8,13 +26,6 @@ inherited supervisor FDs by default), and run a pipe, `flock`, or FIFO
 deadlock autopsy on timeout.
 
 ![subreap catching and explaining a mutual pipe deadlock on timeout](docs/assets/terminal-subreap.png)
-
-### Try it in one command
-
-```sh
-subreap demo                 # spawns a double-forked closed-stdio orphan with a TCP port + flock, cleans up, writes leak.html
-subreap demo --html out.html # write the offline Thulite Vein SVG report to a custom path
-```
 
 ### Catching a closed-stdio orphan and inspecting its resources
 
