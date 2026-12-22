@@ -457,7 +457,7 @@ fn ignore_zombies_drops_zombies_only() {
     assert_eq!(number(&json, "ignored_zombies"), 1, "{json}");
     assert_eq!(number(&json, "reaped"), 1);
     assert!(
-        text.contains("no leaked processes; ignored 1 zombie(s)"),
+        text.contains("no leaked processes; ignored 1 zombie"),
         "{text}"
     );
     assert_eq!(leaks(&json), "]}", "the ignored zombie is not listed");
@@ -1295,7 +1295,7 @@ fn deadlock_autopsy_diagnoses_pipe_wait_cycle() {
         "expected both parent ({ppid}) and child ({cpid}) in human:\n{human}"
     );
     assert!(
-        human.contains("0 survivor(s) still running"),
+        human.contains("0 survivors still running"),
         "expected honest survivors count in timeout line:\n{human}"
     );
     assert!(json.contains("\"detected\":true"), "{json}");
@@ -1366,7 +1366,7 @@ fn timeline_report_v2_and_evidence_v1_are_clean_and_fail_closed_on_bad_path() {
     assert!(human.contains(" ms  command started"), "{human}");
     assert!(human.contains(" ms  command exited 0"), "{human}");
     assert!(
-        human.contains(" ms  finished (exit 64, 0 survivor(s))"),
+        human.contains(" ms  finished (exit 64, 0 survivors)"),
         "{human}"
     );
 

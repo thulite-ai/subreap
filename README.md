@@ -33,15 +33,15 @@ deadlock autopsy on timeout.
 
 ```console
 $ subreap --kill-orphans --timeline -- cargo nextest run
-subreap: LEAK: command exited 0 and left 1 live and 0 zombie descendant(s); reaped 1, killed 1, 0 still running; 74 ms
+subreap: LEAK: command exited 0 and left 1 live and 0 zombie descendants; reaped 1, killed 1, 0 still running; 74 ms
 subreap:   live pid 3362025 ppid 3361917 comm worker [advisory test net::leaks_helper] (closed stdio, 9.2 MiB RSS, listening 127.0.0.1:57937, 1 flock, 2 open FDs) [reaped: signaled 15]
 subreap: timeline (observed supervisor transitions, not exhaustive fork tracing):
 subreap:   +    0 ms  command started (pid 3361960)
 subreap:   +   27 ms  command exited 0
-subreap:   +   49 ms  audit found 1 live, 0 zombie descendant(s)
+subreap:   +   49 ms  audit found 1 live, 0 zombie descendants
 subreap:   +   55 ms  sent SIGTERM+SIGCONT to pid 3362025 (worker)
 subreap:   +   60 ms  reaped pid 3362025 (signaled 15)
-subreap:   +   74 ms  finished (exit 64, 0 survivor(s))
+subreap:   +   74 ms  finished (exit 64, 0 survivors)
 $ echo $?
 64
 ```
@@ -57,7 +57,7 @@ advisory only. It comes from the surviving process's own
 
 ```console
 $ subreap --timeout-ms 1000 --kill-orphans --html deadlock.html -- python3 examples/pipe_deadlock.py
-subreap: TIMEOUT: the command did not finish within the limit (1000 ms); killed 2 process(es), reaped 2, 0 survivor(s) still running; 1023 ms
+subreap: TIMEOUT: the command did not finish within the limit (1000 ms); killed 2 processes, reaped 2, 0 survivors still running; 1023 ms
 subreap: DEADLOCK AUTOPSY (pipe_mutual_deadlock): pid 3997508 (python3) blocked in write on pipe:[191622754] (read end held by pid 3997524 (cat)); pid 3997524 (cat) blocked in splice on pipe:[191622755] (read end held by pid 3997508 (python3))
 subreap:   blocked pid 3997508 ppid 3997497 comm python3 state S syscall write(fd=4) wchan anon_pipe_write blocked=pipe:[191622754] holds_read=pipe:[191622755]
 subreap:   blocked pid 3997524 ppid 3997508 comm cat state S syscall splice(fd=1) wchan pipe_wait_writable blocked=pipe:[191622755] holds_read=pipe:[191622754]
@@ -67,7 +67,7 @@ $ echo $?
 
 ```console
 $ subreap --timeout-ms 800 --kill-orphans --html lock.html -- sh examples/flock_contention.sh
-subreap: TIMEOUT: the command did not finish within the limit (800 ms); killed 4 process(es), reaped 2, 0 survivor(s) still running; 835 ms
+subreap: TIMEOUT: the command did not finish within the limit (800 ms); killed 4 processes, reaped 2, 0 survivors still running; 835 ms
 subreap: DEADLOCK AUTOPSY (lock_contention): pid 3999240 (flock) blocked on flock held by pid 3999085 (flock)
 subreap:   blocked pid 3999079 ppid 3999073 comm sh state S syscall wait4 wchan do_wait
 subreap:   blocked pid 3999085 ppid 3999079 comm flock state S syscall wait4 wchan do_wait

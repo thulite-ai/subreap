@@ -32,7 +32,7 @@
 use crate::cgroup::{CgroupHandle, CgroupSetup};
 use crate::cli::Options;
 use crate::procfs::{self, InheritedFds, LockContext, Proc};
-use crate::report::{DeadlockAutopsy, Leak, Report, State, TimelineEvent};
+use crate::report::{DeadlockAutopsy, Leak, Report, State, TimelineEvent, count};
 use crate::sys::{self, PidFdOpen, Reaped, WaitStatus};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -323,8 +323,8 @@ impl Tracker {
             self.record(
                 "deadlock_autopsy",
                 format!(
-                    "deadlock autopsy inspected {} live descendant(s); no pipe/wait cycle detected",
-                    autopsy.processes.len()
+                    "deadlock autopsy inspected {}; no pipe/wait cycle detected",
+                    count(autopsy.processes.len(), "live descendant")
                 ),
             );
         }
@@ -446,12 +446,18 @@ impl Tracker {
         if settled > 0 {
             self.record(
                 "grace_settled",
-                format!("{settled} descendant(s) exited within grace window"),
+                format!(
+                    "{} exited within grace window",
+                    count(settled, "descendant")
+                ),
             );
         }
         self.record(
             "audit_snapshot",
-            format!("audit found {live_count} live, {zombie_count} zombie descendant(s)"),
+            format!(
+                "audit found {live_count} live, {}",
+                count(zombie_count, "zombie descendant")
+            ),
         );
         Ok((found_leaks, settled))
     }
@@ -881,9 +887,9 @@ pub(crate) fn run_with_env(opts: &Options, extra_env: &[(&str, &OsStr)]) -> Resu
     tracker.record(
         "finished",
         format!(
-            "finished (exit {}, {} survivor(s))",
+            "finished (exit {}, {})",
             report.exit_code(),
-            report.survivors
+            count(report.survivors, "survivor")
         ),
     );
     report.timeline = tracker.timeline;

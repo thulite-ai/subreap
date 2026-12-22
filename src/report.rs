@@ -438,8 +438,11 @@ impl Report {
             let tag = paint(opts.color, "1;31", "TIMEOUT:");
             writeln!(
                 o,
-                "{pfx} {tag} the command did not finish within the limit{limit}; killed {} process(es), reaped {}, {} survivor(s) still running; {} ms",
-                self.killed, self.reaped, self.survivors, self.elapsed_ms
+                "{pfx} {tag} the command did not finish within the limit{limit}; killed {}, reaped {}, {} still running; {} ms",
+                count(self.killed, "process"),
+                self.reaped,
+                count(self.survivors, "survivor"),
+                self.elapsed_ms
             )
             .ok();
             if let Some(autopsy) = &self.deadlock_autopsy {
@@ -461,7 +464,7 @@ impl Report {
         let ignored = if self.ignored_zombies == 0 {
             String::new()
         } else {
-            format!("; ignored {} zombie(s)", self.ignored_zombies)
+            format!("; ignored {}", count(self.ignored_zombies, "zombie"))
         };
         if self.leaks.is_empty() {
             let clean = paint(opts.color, "32", "no leaked processes");
@@ -479,9 +482,9 @@ impl Report {
             };
             writeln!(
                 o,
-                "{pfx} {verdict}command {ended} and left {} live and {} zombie descendant(s); reaped {}, killed {}, {} still running{ignored}; {} ms",
+                "{pfx} {verdict}command {ended} and left {} live and {}; reaped {}, killed {}, {} still running{ignored}; {} ms",
                 self.leaked_live(),
-                self.leaked_zombies(),
+                count(self.leaked_zombies(), "zombie descendant"),
                 self.reaped,
                 self.killed,
                 self.survivors,
@@ -676,6 +679,20 @@ pub(crate) fn format_resource_summary(r: &ResourceForensics) -> String {
     parts.join(", ")
 }
 
+/// `1 run`, `2 runs`, `2 matches`, `2 entries`.
+pub(crate) fn count(n: impl std::fmt::Display, what: &str) -> String {
+    let n = n.to_string();
+    if n == "1" {
+        return format!("1 {what}");
+    }
+    let (stem, end) = match what.strip_suffix('y') {
+        Some(stem) => (stem, "ies"),
+        None if what.ends_with(['s', 'h', 'x']) => (what, "es"),
+        None => (what, "s"),
+    };
+    format!("{n} {stem}{end}")
+}
+
 fn plural(n: usize) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
@@ -725,8 +742,8 @@ fn write_human_autopsy(o: &mut String, a: &DeadlockAutopsy, color: bool) {
     } else if !a.processes.is_empty() {
         writeln!(
             o,
-            "{pfx} DEADLOCK AUTOPSY (none): no pipe/wait cycle detected across {} live descendant(s)",
-            a.processes.len()
+            "{pfx} DEADLOCK AUTOPSY (none): no pipe/wait cycle detected across {}",
+            count(a.processes.len(), "live descendant")
         )
         .ok();
     }
@@ -1073,7 +1090,7 @@ mod tests {
         assert!(r.json(false, false).contains("\"ignored_zombies\":2,"));
         assert!(
             r.human(render(false))
-                .contains("no leaked processes; ignored 2 zombie(s);")
+                .contains("no leaked processes; ignored 2 zombies;")
         );
         let with_live = Report {
             command_exit: Some(0),
@@ -1085,7 +1102,7 @@ mod tests {
         assert!(
             with_live
                 .human(render(false))
-                .contains("still running; ignored 1 zombie(s);")
+                .contains("still running; ignored 1 zombie;")
         );
     }
 
@@ -1206,7 +1223,7 @@ mod tests {
             ..Report::default()
         };
         let h = r.human(render(false));
-        assert!(h.contains("1 survivor(s) still running"), "{h}");
+        assert!(h.contains("1 survivor still running"), "{h}");
         assert!(!r.is_complete());
     }
 
