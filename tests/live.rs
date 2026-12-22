@@ -461,10 +461,11 @@ fn a_process_whose_main_thread_ended_is_live_and_is_cleaned_up() {
 fn adopted_zombies_are_collected_while_the_command_still_runs() {
     // Five helpers double-fork and exit at once; the command then stays alive
     // until told to stop. Without mid-run collection their zombies would sit
-    // in the process table for as long as the command runs.
+    // in the process table for as long as the command runs. Each lives a
+    // moment longer than its shell, which would otherwise collect it.
     let dir = scratch("midrun-reap");
     let (ready, go) = (dir.join("ready"), dir.join("go"));
-    let script = "for i in 1 2 3 4 5; do ( true & ); done; sleep 0.3; : > \"$READY\"; \
+    let script = "for i in 1 2 3 4 5; do ( sleep 0.1 & ); done; sleep 0.4; : > \"$READY\"; \
                   until [ -e \"$GO\" ]; do sleep 0.02; done; exit 0";
     let child = command(&["--json", "--", "sh", "-c", script])
         .env("READY", &ready)
