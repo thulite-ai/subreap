@@ -1,6 +1,6 @@
 //! Static offline HTML report in the Thulite "Vein" aesthetic, matching
 //! `scopedrift`'s calm, architectural monochrome layout: pure `#000000` OLED
-//! ground, sparse static starfield, subtle SVG grain, embedded Space Grotesk
+//! ground, sparse static starfield, embedded Space Grotesk
 //! and `JetBrains` Mono (SIL OFL 1.1), sticky solid bar, single-row
 //! verdict bar, and calm `1px` hairline SVG diagrams.
 //!
@@ -64,7 +64,6 @@ html,body{
   text-rendering:optimizeLegibility;
 }
 .sky{position:fixed;inset:0;width:100%;height:100%;z-index:0;pointer-events:none}
-.grain{position:fixed;inset:0;width:100%;height:100%;z-index:1;pointer-events:none;opacity:.032;mix-blend-mode:overlay}
 .bar,.top,main,footer{position:relative;z-index:2}
 .bar{
   position:sticky;
@@ -245,9 +244,6 @@ footer{padding-bottom:52px}
 .foot-inner a{color:var(--hornblende);font:400 0.8rem/1 var(--font-mono);text-decoration:none;border-bottom:1px solid transparent;padding-bottom:2px}
 .foot-inner a:hover,.foot-inner a:focus-visible{color:var(--calcite);border-bottom-color:var(--thulite)}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
-@media (prefers-reduced-transparency:reduce){
-  .grain{display:none}
-}
 @media (prefers-contrast:more){
   :root{--line:rgb(255 255 255 / 0.24);--line-strong:rgb(255 255 255 / 0.42);--calcite-2:#d6d6d6;--hornblende:#c4c4c4}
 }
@@ -264,7 +260,7 @@ footer{padding-bottom:52px}
   dd{margin-bottom:8px}
 }
 @media print{
-  .sky,.grain{display:none}
+  .sky{display:none}
   .bar{position:static}
   article{display:block}
   .viewport{overflow:visible}
@@ -343,10 +339,6 @@ footer{padding-bottom:52px}
 <circle cx="1224" cy="886" r="1.2" fill="#e6e6e6" opacity="0.36"/>
 <circle cx="1378" cy="952" r="1.6" fill="#e6e6e6" opacity="0.58"/>
 <circle cx="1518" cy="916" r="1.1" fill="#e6e6e6" opacity="0.34"/>
-</svg>
-<svg class="grain" aria-hidden="true">
-<filter id="thulite-grain"><feTurbulence type="fractalNoise" baseFrequency="0.80" numOctaves="3" stitchTiles="stitch"/></filter>
-<rect width="100%" height="100%" filter="url(#thulite-grain)"/>
 </svg>"##;
 
 /// Official Thulite warm-grotesk lowercase wordmark (`viewBox="0 0 544 142"`)
@@ -1284,14 +1276,13 @@ mod tests {
             ..Report::default()
         };
         let page = render(&r, &opts);
-        // Embedded Space Grotesk & JetBrains Mono + scopedrift Vein tokens + sky + grain
+        // Embedded Space Grotesk & JetBrains Mono + scopedrift Vein tokens + sky
         assert!(page.contains("data:font/woff2;base64,"));
         assert!(page.contains("font-src data:"));
         assert!(page.contains("--ink-0:#000000"));
         assert!(page.contains(r#"viewBox="0 0 544 142""#));
         assert!(page.contains(r##"fill="#ff2e88""##));
         assert!(page.contains(r#"class="sky""#));
-        assert!(page.contains(r#"class="grain""#));
         assert!(page.contains(r#"class="product">SUBREAP<"#));
         // Compact single-row verdict bar
         assert!(page.contains(r#"<div class="verdict">"#));
