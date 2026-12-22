@@ -5,7 +5,8 @@
 //!
 //! The order of a run:
 //!
-//! 1. become a child subreaper, so every descendant whose parent dies is
+//! 1. refuse to start with children from before, then become a child
+//!    subreaper, so every descendant whose parent dies is
 //!    handed to this process instead of to init (and optionally prepare an
 //!    ephemeral delegated cgroup v2 subtree);
 //! 2. start the command (stdio inherited, or tiny pipes for `--tiny-pipe`)
@@ -723,12 +724,40 @@ fn setup_tiny_pipes(cmd: &mut Command, pipe_delay_ms: u64) -> Result<TinyPipes, 
     })
 }
 
-fn init_supervisor() -> Result<(), String> {
+/// Refuses to start while this process has children. A shell that becomes
+/// subreap through `exec` hands over its background jobs, and what they leave
+/// later would come to this process just as the command's leftovers do.
+///
+/// Has to come before `set_child_subreaper`. Until then the children of a
+/// child go elsewhere when it ends, so without a child there is nobody.
+fn refuse_earlier_children(me: u32) -> Result<(), String> {
+    loop {
+        match sys::reap_any().map_err(|e| format!("waitpid failed: {e}"))? {
+            Reaped::Child(..) => {}
+            Reaped::NoChildren => return Ok(()),
+            Reaped::NoneReady => break,
+        }
+    }
+    let who = procfs::snapshot()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|p| p.ppid == me)
+        .map_or_else(
+            || String::from("a process"),
+            |p| format!("{} (pid {})", p.comm, p.pid),
+        );
+    Err(format!(
+        "{who} is a child of subreap already, before the command starts. A shell hands over its background jobs when it becomes subreap, through `exec` or for the last command of `sh -c`. Keep the shell, as in `subreap -- <cmd>; exit $?`"
+    ))
+}
+
+fn init_supervisor(me: u32) -> Result<(), String> {
     if !procfs::is_own_table().map_err(|e| format!("cannot read /proc: {e}"))? {
         return Err(String::from(
             "/proc shows another PID namespace, so subreap cannot see what the command leaves; mount one for this namespace, as `unshare --mount-proc` does",
         ));
     }
+    refuse_earlier_children(me)?;
     sys::set_child_subreaper().map_err(|e| {
         format!("cannot become a subreaper (PR_SET_CHILD_SUBREAPER, Linux 3.4 or later): {e}")
     })?;
@@ -819,7 +848,7 @@ pub(crate) fn run_with_env(opts: &Options, extra_env: &[(&str, &OsStr)]) -> Resu
     let me = std::process::id();
     // Snapshot inherited supervisor FDs before opening cgroup or tiny-pipe FDs.
     let inherited_fds = InheritedFds::snapshot_self();
-    init_supervisor()?;
+    init_supervisor(me)?;
 
     let (program, args) = opts.command.split_first().ok_or("no command given")?;
     let mut cmd = Command::new(program);

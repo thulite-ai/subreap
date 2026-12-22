@@ -346,6 +346,49 @@ fn unreaped_zombie_is_caught_and_reaped() {
     assert!(text.contains("zombie pid "), "{text}");
 }
 
+/// A shell that becomes subreap keeps its background jobs. They are not the command's.
+#[test]
+fn a_child_from_before_the_start_is_left_alone() {
+    let dir = scratch("earlier-child");
+    let (pidfile, receipt, ran) = (dir.join("pid"), dir.join("ev.json"), dir.join("ran"));
+    let _guard = KillOnDrop(pidfile.clone());
+    let shell = |script: &str| {
+        Command::new("sh")
+            .args(["-c", script])
+            .env("SUBREAP", env!("CARGO_BIN_EXE_subreap"))
+            .env("PIDFILE", &pidfile)
+            .env("RECEIPT", &receipt)
+            .env("RAN", &ran)
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run sh")
+    };
+    let out = shell(
+        "sleep 30 >/dev/null 2>&1 & echo $! > \"$PIDFILE\"; \
+         exec \"$SUBREAP\" --kill-orphans --evidence \"$RECEIPT\" -- touch \"$RAN\"",
+    );
+    let (text, pid) = (stderr_text(&out), pid_from(&pidfile));
+    assert_eq!(out.status.code(), Some(2), "{text}");
+    assert!(text.contains(&format!("(pid {pid})")), "{text}");
+    assert!(!ran.exists(), "the command must not start");
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).expect("still there");
+    assert!(!stat.contains(") Z "), "it was killed: {stat}");
+    let receipt_text = fs::read_to_string(&receipt).unwrap();
+    assert!(
+        receipt_text.contains(r#""outcome":"unknown""#),
+        "{receipt_text}"
+    );
+
+    // One that has ended already left nobody behind, and is no leak of the command.
+    let out = shell(
+        "true & P=$! exec sh -c 'while read -r _ _ s _ < /proc/$P/stat && [ \"$s\" != Z ]; \
+         do :; done 2>/dev/null; exec \"$SUBREAP\" -- touch \"$RAN\"'",
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    assert!(ran.exists());
+}
+
 #[test]
 fn grace_lets_a_slow_shutdown_finish_and_without_it_the_process_is_a_leak() {
     let script = "( sleep 0.4 <&- >&- 2>&- & ); exit 0";

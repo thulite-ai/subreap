@@ -335,7 +335,7 @@ With `--exit-mode compat` (default):
 | command's own code | The command failed. Leaks are still reported. If a signal ended it, `128 + signal`. |
 | `64` | The command exited 0, but left a live or zombie descendant (a live one, with `--ignore-zombies`). |
 | `65` | `--timeout-ms` expired. Deadlock autopsy and bounded tree cleanup ran; check `survivors` in the report to see whether any unkillable or restricted processes remained. |
-| `2` | Bad command line, command could not start, `--cgroup require` without delegation, unwritable output path, or setup failure (`/proc` or subreaper unavailable). |
+| `2` | Bad command line, command could not start, `--cgroup require` without delegation, unwritable output path, or setup failure (`/proc` or subreaper unavailable, or a child from before the start). |
 
 With `--exit-mode thulite`: `0` = clean pass, `1` = leak, timeout, or command
 failure, `2` = subreap usage or setup error.
@@ -416,6 +416,10 @@ companion reports.
 - **File locks need Linux 4.1 or later.** Older kernels, and some sandboxes, do
   not say which open file a lock belongs to. The report then marks the
   inspection as partial.
+- **It starts without children.** A shell that becomes subreap, through `exec`
+  or for the last command of `sh -c`, hands over its background jobs. Subreap
+  could not tell what they leave from what the command leaves, so it names one,
+  runs nothing, and exits 2. Keep the shell: `subreap -- <cmd>; exit $?`.
 - **`/proc` has to show the same PID namespace.** In a container made without a
   `/proc` of its own, subreap says so, runs nothing, and exits 2. If a mount
   option such as `hidepid` hides a process the command left, it exits 2 at the

@@ -6,6 +6,8 @@ A helper that turns itself into a daemon while subreap reads the process table i
 
 A process whose main thread has ended while its other threads run is now live. The kernel shows such a process as a zombie. Subreap reported it as one, could pass it under `--grace-ms` or `--ignore-zombies`, and left it running after a timeout or with `--kill-orphans`. It is now reported with its test and resources, and cleaned up like any other.
 
+Background jobs of a shell that becomes subreap are left alone. A shell hands them over with `exec subreap`, or when subreap is the last command of `sh -c`. Subreap counted them as leaks of the command, and `--kill-orphans` ended them. It now names such a process, runs nothing and exits 2.
+
 A signal that is ignored when subreap starts stays ignored, for the command too. A shell ignores Ctrl-C for a job in the background, and subreap turned it on again, so the command ended where it would have gone on.
 
 `--kill-orphans` and the timeout work in a container whose profile refuses process handles (`pidfd_open`). Every signal used to be dropped there, and the leftovers kept running.
