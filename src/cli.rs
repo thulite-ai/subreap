@@ -189,6 +189,11 @@ impl Options {
             ("--html", &self.html_path),
             ("--evidence", &self.evidence_path),
         ];
+        // Without an output nothing can be lost. A look at a file can wait for a server that
+        // does not answer.
+        if outputs.iter().all(|(_, path)| path.is_none()) {
+            return Ok(());
+        }
         let named = self
             .command
             .iter()
