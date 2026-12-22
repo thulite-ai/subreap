@@ -51,7 +51,7 @@ const HEAD_POST_FONTS: &str = r##"
   --font-mono:"JetBrains Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;
   --ease-out:cubic-bezier(0.2,0.8,0.2,1);
 }
-*{box-sizing:border-box}
+*{box-sizing:border-box;font-variant-ligatures:no-contextual!important}
 ::selection{background:var(--selection);color:var(--calcite)}
 :focus-visible{outline:2px solid var(--thulite);outline-offset:3px;border-radius:3px}
 html,body{
@@ -179,7 +179,7 @@ h2{margin:0;font:500 1.05rem/1.35 var(--font-sans);letter-spacing:-.015em;color:
 .hint small{display:block;font:500 0.72rem/1.4 var(--font-mono);letter-spacing:.1em;text-transform:uppercase;color:var(--open);margin-bottom:4px}
 .hint p{margin:0;font-size:0.9rem;color:var(--calcite-2)}
 .viewport{overflow:auto;margin-top:16px;padding:4px 0}
-.diagram{display:block;width:100%;height:auto;min-width:680px}
+.diagram{display:block;width:100%;height:auto;min-width:var(--w)}
 .diagram text{font:400 12.5px var(--font-mono);fill:var(--calcite);white-space:pre}
 .diagram .sub{font-size:11.5px;fill:var(--hornblende)}
 .diagram .strong{font-weight:500;fill:var(--calcite)}
@@ -211,7 +211,7 @@ article:target{border-color:var(--line-strong)}
 dl{display:grid;grid-template-columns:minmax(120px,20%) 1fr;gap:6px 16px;margin:0}
 dt{font:400 0.75rem/1.6 var(--font-mono);letter-spacing:.08em;text-transform:uppercase;color:var(--hornblende)}
 dd{margin:0;font:400 0.82rem/1.6 var(--font-mono);color:var(--calcite);white-space:pre-wrap;overflow-wrap:anywhere}
-#zoom:checked~.viewport .diagram{width:145%}
+#zoom:checked~.viewport .diagram{width:145%;min-width:calc(1.45*var(--w))}
 #waits:checked~.viewport .child-wait{opacity:.18}
 summary{cursor:pointer;list-style:none;font:500 0.95rem/1.3 var(--font-sans);color:var(--calcite);display:flex;align-items:center;justify-content:space-between}
 #resources details{margin-top:10px;padding:12px 16px;background:var(--ink-0)}
@@ -245,6 +245,7 @@ footer{padding-bottom:52px}
 }
 .foot-inner a{color:var(--hornblende);font:400 0.8rem/1 var(--font-mono);text-decoration:none;border-bottom:1px solid transparent;padding-bottom:2px}
 .foot-inner a:hover,.foot-inner a:focus-visible{color:var(--calcite);border-bottom-color:var(--thulite)}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
 @media (prefers-reduced-transparency:reduce){
   .grain{display:none}
   .bar{backdrop-filter:none;-webkit-backdrop-filter:none;background:var(--ink-0)}
@@ -475,7 +476,7 @@ fn header(out: &mut String, r: &Report, has_resources: bool) {
     write!(
         out,
         r##"<a href="#timeline">Timeline</a></div></div></nav>
-<header class="top" id="top"><p class="eyebrow">// Linux PR_SET_CHILD_SUBREAPER · {cg_eyebrow} · offline report</p><h1>{title}<span class="period" aria-hidden="true">.</span></h1><p class="lead">{lead}</p></header>
+<header class="top" id="top"><p class="eyebrow">{cg_eyebrow} · offline report</p><h1>{title}<span class="period" aria-hidden="true">.</span></h1><p class="lead">{lead}</p></header>
 <main><div class="verdict"><p class="status {color}">EXIT {}</p><p class="counts">"##,
         r.exit_code(),
     )
@@ -803,7 +804,7 @@ fn tree(out: &mut String, nodes: &[Node<'_>]) {
 <input type="checkbox" id="zoom" class="sr-toggle"><input type="checkbox" id="all" class="sr-toggle">
 <div class="panel-head"><div><h2>Process tree</h2><p class="panel-sub">{} observed · Select a process for details. Dashed branches mark adoption or a missing parent.</p></div>
 <div class="pill-bar"><label class="pill pill-zoom" for="zoom">Enlarge tree</label><label class="pill pill-all" for="all">Show all details</label></div></div>
-<div class="viewport"><svg class="diagram" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" role="group" aria-label="Observed processes">"#,
+<div class="viewport"><svg class="diagram" style="--w:{width}px" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" role="group" aria-label="Observed processes">"#,
         rows.len()
     )
     .ok();
@@ -831,8 +832,8 @@ fn tree(out: &mut String, nodes: &[Node<'_>]) {
             out,
             r##"<a href="#process-{}"><g id="node-{}" class="node {}" data-pid="{}" transform="translate({x} {y})">
 <title>PID {} · {} · {}</title><rect y="-32" width="{CARD_WIDTH}" height="64" rx="8"/>
-<circle cx="20" cy="-9" r="4" class="{}"/><text x="33" y="-5" class="strong">{}</text><text x="276" y="-5" class="pid-label">PID {}</text>
-<text x="742" y="-5" text-anchor="end" class="tag">{}</text><text x="33" y="16" class="sub">{}</text></g></a>"##,
+<circle cx="20" cy="-9" r="4" class="{}"/><text x="33" y="-5"><tspan class="strong">{}</tspan><tspan dx="16" class="tag">{}</tspan></text>
+<text x="742" y="-5" text-anchor="end" class="pid-label">PID {}</text><text x="33" y="16" class="sub">{}</text></g></a>"##,
             row.index,
             row.index,
             n.class,
@@ -842,8 +843,8 @@ fn tree(out: &mut String, nodes: &[Node<'_>]) {
             text(&n.detail_summary),
             n.dot_class,
             short(n.name, 26),
-            n.pid,
             text(&n.status),
+            n.pid,
             short(&n.card_summary, 96)
         )
         .ok();
@@ -1146,7 +1147,7 @@ fn graph(out: &mut String, a: &DeadlockAutopsy, nodes: &[Node<'_>]) {
     let height = cycle_height.saturating_add(extra_edges.len().saturating_mul(78));
     write!(
         out,
-        r##"<div class="viewport"><svg class="diagram" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {MIN_VIEWBOX_WIDTH} {height}" role="group" aria-label="Wait dependencies">
+        r##"<div class="viewport"><svg class="diagram" style="--w:{MIN_VIEWBOX_WIDTH}px" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {MIN_VIEWBOX_WIDTH} {height}" role="group" aria-label="Wait dependencies">
 <defs>
 <marker id="tip" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#6fd19c"/></marker>
 <marker id="tip-err" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto"><path d="M0 0L6 3L0 6Z" fill="#ef7467"/></marker>
