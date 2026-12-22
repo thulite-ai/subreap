@@ -3,17 +3,21 @@
 //! function with its own `// SAFETY:` comment. `tests/lints.rs` checks that
 //! no other file says `unsafe`.
 //!
-//! The constants and the `sigaction` layout below are the Linux values shared
-//! by x86-64 and 64-bit Arm, including the two pidfd system call numbers.
+//! The constants and layouts below are the Linux values shared by x86-64 and
+//! 64-bit Arm, including the two pidfd system call numbers. Only the number of
+//! `statx` differs.
 #![allow(
     unsafe_code,
-    reason = "raw prctl, waitpid, kill, fcntl, sigaction and pidfd calls; there is no safe std interface for them"
+    reason = "raw prctl, waitpid, kill, fcntl, sigaction, statx and pidfd calls; there is no safe std interface for them"
 )]
 
-use std::ffi::{CStr, c_int, c_long, c_ulong, c_void};
+use std::ffi::{CStr, CString, c_int, c_long, c_ulong, c_void};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -39,6 +43,17 @@ const ENOSYS: i32 = 38;
 const SYS_PIDFD_SEND_SIGNAL: c_long = 424;
 /// `__NR_pidfd_open` (Linux 5.3): the same number on x86-64 and 64-bit Arm.
 const SYS_PIDFD_OPEN: c_long = 434;
+/// `__NR_statx` (Linux 4.11).
+const SYS_STATX: c_long = if cfg!(target_arch = "x86_64") {
+    332
+} else {
+    291
+};
+const AT_FDCWD: c_int = -100;
+/// `statx` flag: answer with what this system knows already.
+const AT_STATX_DONT_SYNC: c_int = 0x4000;
+/// `STATX_TYPE | STATX_INO`: the fields wanted.
+const STATX_TYPE_INO: c_int = 0x101;
 /// `sigaction` flag: do not report a child that only stopped or continued.
 const SA_NOCLDSTOP: c_int = 1;
 /// `sigaction` flag: restart a system call the handler interrupted.
@@ -59,12 +74,24 @@ struct SigAction {
     restorer: usize,
 }
 
+/// The kernel's `struct statx`, 256 bytes on every processor.
+#[repr(C)]
+struct Statx {
+    _head: [u32; 7],
+    mode: u16,
+    _spare: u16,
+    inode: u64,
+    _sizes_and_times: [u64; 12],
+    device: [u32; 2],
+    _tail: [u64; 14],
+}
+
 // SAFETY: these are the C library's own declarations (`prctl(2)`,
 // `waitpid(2)`, `kill(2)`, `fcntl(2)`, `sigaction(2)`, `write(2)`,
 // `setsid(2)`, `close(2)`, `flock(2)` and `syscall(2)`); every call site
 // below passes the argument types and counts those functions document.
 // `syscall` is variadic and reads each argument as a `long`, so its call
-// sites pass nothing else.
+// sites pass nothing else than that and pointers, which are as wide.
 unsafe extern "C" {
     fn prctl(option: c_int, ...) -> c_int;
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
@@ -271,6 +298,64 @@ pub(crate) fn pidfd_open(pid: u32) -> io::Result<PidFdOpen> {
         Some(ENOSYS | EPERM) => Ok(PidFdOpen::Unsupported),
         _ => Err(err),
     }
+}
+
+/// What this system knows about a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileStat {
+    pub(crate) is_file: bool,
+    pub(crate) inode: u64,
+    /// The device and the inode: the same for two names of one file.
+    pub(crate) id: (u64, u64),
+}
+
+/// `stat(2)` without a question to the server behind a network or user-space
+/// file system. A server among the watched processes may have stopped
+/// answering, and an ordinary `stat` would then wait for it, out of reach of
+/// every signal.
+pub(crate) fn stat_cached(path: &Path) -> io::Result<FileStat> {
+    let name = CString::new(path.as_os_str().as_bytes())?;
+    let mut found = Statx {
+        _head: [0; 7],
+        mode: 0,
+        _spare: 0,
+        inode: 0,
+        _sizes_and_times: [0; 12],
+        device: [0; 2],
+        _tail: [0; 14],
+    };
+    // SAFETY: `syscall(__NR_statx, dir, path, flags, mask, buffer)` reads the
+    // NUL-terminated `name` and writes one `struct statx` through the last
+    // pointer; `name` and `found` are live, and `found` writable, for the call.
+    let rc = unsafe {
+        syscall(
+            SYS_STATX,
+            c_long::from(AT_FDCWD),
+            name.as_ptr(),
+            c_long::from(AT_STATX_DONT_SYNC),
+            c_long::from(STATX_TYPE_INO),
+            &raw mut found,
+        )
+    };
+    if rc == 0 {
+        let [major, minor] = found.device.map(u64::from);
+        return Ok(FileStat {
+            is_file: found.mode & 0o170_000 == 0o100_000,
+            inode: found.inode,
+            id: ((major << 32) | minor, found.inode),
+        });
+    }
+    let err = io::Error::last_os_error();
+    if !matches!(err.raw_os_error(), Some(ENOSYS | EPERM)) {
+        return Err(err);
+    }
+    // Linux before 4.11, or a container profile that does not know the call.
+    let meta = std::fs::metadata(path)?;
+    Ok(FileStat {
+        is_file: meta.is_file(),
+        inode: meta.ino(),
+        id: (meta.dev(), meta.ino()),
+    })
 }
 
 /// Sends `sig` to the process behind `fd`. `Ok(false)` means it is gone.
@@ -554,6 +639,28 @@ mod tests {
             assert_eq!(std::mem::offset_of!(SigAction, restorer), 144);
             assert_eq!(size_of::<SigAction>(), 152);
         }
+    }
+
+    #[test]
+    fn statx_knows_the_same_as_stat() {
+        assert_eq!(size_of::<Statx>(), 256);
+        assert_eq!(std::mem::offset_of!(Statx, mode), 28);
+        assert_eq!(std::mem::offset_of!(Statx, inode), 32);
+        assert_eq!(std::mem::offset_of!(Statx, device), 136);
+        let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let src = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+        let known = |path: &str| stat_cached(Path::new(path)).expect(path);
+        for path in [manifest, src, "/dev/null", "/proc/self/status"] {
+            let meta = std::fs::metadata(path).expect(path);
+            assert_eq!(known(path).is_file, meta.is_file(), "{path}");
+        }
+        let inode = std::fs::metadata(manifest).expect("own manifest").ino();
+        assert_eq!(known(manifest).inode, inode);
+        assert_eq!(known(manifest), known(&format!("{src}/../Cargo.toml")));
+        assert_ne!(known(manifest).id, known(src).id);
+        assert_ne!(known(manifest).id.0, known("/proc").id.0);
+        assert!(stat_cached(Path::new("/nonexistent")).is_err());
+        assert!(stat_cached(Path::new("a\0b")).is_err());
     }
 
     #[test]

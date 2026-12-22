@@ -12,6 +12,12 @@ A signal that is ignored when subreap starts stays ignored, for the command too.
 
 A `/proc` that shows another PID namespace is refused with exit 2 before the command starts. Subreap used to look its own number up in the wrong table and list strangers as leaks. A leftover process that `/proc` hides, as `hidepid` does, now ends the run with exit 2 too, not with a clean report.
 
+A hung file system no longer hangs subreap. When a leftover process had a file open on a network or user-space file system whose server had stopped answering, subreap waited for that server before it cleaned anything up. It now takes what the kernel knows already and goes on.
+
+File locks are read from the files a process has open, so each lock is reported with the processes that hold it. A process that merely had the locked file open used to count as a holder, and commands waiting for one lock blamed each other. On btrfs, on layered file systems and in containers, a lock whose taker had ended was missed. Waits in `fcntl` are recognised on current kernels, and only a lock of the same kind on the same bytes counts as being in the way.
+
+`lock_wait_cycle` names a lock whose holder waits for the process that wants it, for example a command under `flock` that runs `flock` on the same file again.
+
 A full or closed stderr no longer crashes subreap with exit 101 after the command finished. The exit code follows the verdict again, and `--report` and `--evidence` are still written. Before, an older receipt stayed in place.
 
 Help or version text that cannot be written to standard output is an error with exit code 2. It used to end with exit code 0.

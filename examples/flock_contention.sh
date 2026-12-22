@@ -1,5 +1,5 @@
 #!/bin/sh
-# Textbook flock(2) lock-contention hang diagnosed by subreap via /proc/locks:
+# Textbook flock(2) lock-contention hang diagnosed by subreap:
 #
 #   subreap --timeout-ms 800 --kill-orphans --html lock.html -- sh examples/flock_contention.sh
 set -eu

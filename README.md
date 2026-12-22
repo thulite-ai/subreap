@@ -80,7 +80,8 @@ $ echo $?
 Right before bounded cleanup on timeout, `subreap` snapshots
 `/proc/<pid>/syscall`, `/proc/<pid>/wchan`, `/proc/<pid>/stat`, pipe
 descriptors (`/proc/<pid>/fd` + `fdinfo`, excluding inherited supervisor pipes),
-and `/proc/locks` for every live descendant. On both `x86_64` and `aarch64`, it
+and file locks (`fdinfo` and `/proc/locks`) for every live descendant. On both
+`x86_64` and `aarch64`, it
 decodes `read`, `write`, `readv`, `writev`, `splice`, `vmsplice`, `tee`,
 `sendfile`, `copy_file_range`, `flock`, `fcntl`, `openat`, `wait4`, `waitid`,
 `accept4`, `connect`, `recvfrom`, `poll`, `ppoll`, `select`, `pselect6`,
@@ -88,8 +89,9 @@ decodes `read`, `write`, `readv`, `writev`, `splice`, `vmsplice`, `tee`,
 `nanosleep`, and `clock_nanosleep` to diagnose:
 
 - `pipe_mutual_deadlock` and `pipe_wait_cycle` (closed dependency cycles)
+- `lock_wait_cycle` (the holder of a file lock waits for the process that wants it, as in `flock L sh -c 'flock L true'`)
 - `pipe_stall` and `pipe_delay_stall` (opposite end held open or `--pipe-delay-ms`)
-- `lock_contention` (`flock`/`fcntl` waiters correlated against `/proc/locks` holders)
+- `lock_contention` (`flock`/`fcntl` waiters with the processes that hold the lock in their way)
 - `fifo_open_stall` (`openat` blocked in `wait_for_partner` with no FIFO peer)
 - `wait_stall` (parent waiting on a child at the deadline)
 
@@ -292,7 +294,7 @@ run-wrapper = "subreap"
 | `--no-resources` | Disable held-resource inspection, including raw paths. |
 | `--show-resources` | Enable resource inspection and include raw file, lock and GPU device paths in all reports. Off by default. |
 | `--include-inherited-fds` | Do not subtract descriptors (`>= 3`) already open in `subreap` at startup when auditing live survivors. Off by default. |
-| `--deadlock-autopsy` | Snapshot `/proc/<pid>/syscall`, `wchan`, `stat`, pipe descriptors, and `/proc/locks` right before timeout cleanup. Automatic on `--timeout-ms`. |
+| `--deadlock-autopsy` | Snapshot `/proc/<pid>/syscall`, `wchan`, `stat`, pipe descriptors, and file locks right before timeout cleanup. Automatic on `--timeout-ms`. |
 | `--timeline` | Print monotonic `+  14 ms  ...` supervisor-observed lifecycle transitions (explicitly observed transitions, not exhaustive fork tracing). |
 | `--cgroup <MODE>` | Delegated cgroup v2 containment: `off` (default), `auto`, or `require`. Moves the child into an ephemeral sub-cgroup before `exec`, reads `memory.peak`, `pids.peak`, and `cgroup.events` (`populated`), and uses `cgroup.kill` on hard cleanup. `require` exits 2 if delegation is unavailable (never silently degrades). |
 | `--cgroup-root <DIR>` | Use this writable delegated directory under `/sys/fs/cgroup`. Implies `require` unless `auto` is specified. Conflicts with `off`. |
@@ -411,6 +413,9 @@ companion reports.
 - **Linux only.** Requires `PR_SET_CHILD_SUBREAPER` (Linux 3.4+) and `/proc`
   on x86-64 or 64-bit Arm. On any other system the binary builds, says it
   cannot supervise anything, runs nothing, and exits 2.
+- **File locks need Linux 4.1 or later.** Older kernels, and some sandboxes, do
+  not say which open file a lock belongs to. The report then marks the
+  inspection as partial.
 - **`/proc` has to show the same PID namespace.** In a container made without a
   `/proc` of its own, subreap says so, runs nothing, and exits 2. If a mount
   option such as `hidepid` hides a process the command left, it exits 2 at the
@@ -438,7 +443,7 @@ src/html_fonts.rs  embedded Latin variable WOFF2 Space Grotesk and JetBrains Mon
 src/evidence.rs    thulite-evidence-v1 receipt and subjects
 src/sha256.rs      SHA-256 digests for evidence subjects
 src/json.rs        JSON string/array serialization with control & bidi escaping
-src/sys.rs         the only file with unsafe code (prctl, waitpid, kill, fcntl, sigaction, pidfd, setsid, flock, close, pre_exec write)
+src/sys.rs         the only file with unsafe code (prctl, waitpid, kill, fcntl, sigaction, pidfd, statx, setsid, flock, close, pre_exec write)
 examples/          runnable pipe_deadlock.py and flock_contention.sh deadlock demos
 action.yml         SHA256SUMS-verified prebuilt / offline-fallback composite GitHub Action
 tests/live.rs      real commands on a real Linux kernel

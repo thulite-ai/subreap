@@ -5,12 +5,13 @@
 use crate::report::{
     BlockedProc, DeadlockAutopsy, ResourceDetails, ResourceForensics, WaitEdge, proc_text,
 };
+use crate::sys;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read};
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::os::unix::fs::MetadataExt;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 
 /// How much of `/proc/<pid>/cmdline` is read and kept.
@@ -23,7 +24,8 @@ const ATTRIBUTION_VALUE_MAX: usize = 256;
 /// Maximum bytes read from `/proc/<pid>/status`, `/proc/<pid>/syscall`, or
 /// `/proc/<pid>/wchan`.
 const SMALL_PROC_MAX: u64 = 64 * 1024;
-/// Maximum bytes read from `/proc/locks` or `/proc/<pid>/net/*`.
+/// Maximum bytes read from `/proc/locks`, `/proc/<pid>/net/*`,
+/// `/proc/<pid>/mountinfo`, or the `fdinfo` of one file with its locks.
 const TABLE_PROC_MAX: u64 = 2 * 1024 * 1024;
 /// Maximum open file descriptors inspected per process before marking
 /// `inspection_complete = false`.
@@ -312,13 +314,6 @@ fn is_stdio_stream(target: &str) -> bool {
     target != "/dev/null" && !target.starts_with("socket:[")
 }
 
-/// Splits a Linux `dev_t` into `(major, minor)` matching `/proc/locks`.
-fn split_dev(dev: u64) -> (u64, u64) {
-    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
-    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
-    (major, minor)
-}
-
 /// Snapshot of descriptors already open in the `subreap` supervisor at startup
 /// so inherited caller FDs (sockets, GPU devices, deleted files, parent pipes)
 /// are not falsely blamed on leaked descendants or timeout pipe graphs.
@@ -329,8 +324,8 @@ pub(crate) struct InheritedFds {
     pub(crate) extra_targets: BTreeSet<String>,
     /// `(fd, target)` pairs for supervisor `anon_inode:*` descriptors `>= 3`.
     pub(crate) extra_anon_fds: BTreeSet<(u32, String)>,
-    /// `(major, minor, ino)` for supervisor filesystem descriptors `>= 3`.
-    pub(crate) extra_dev_inos: BTreeSet<(u64, u64, u64)>,
+    /// `(device, inode)` for supervisor filesystem descriptors `>= 3`.
+    pub(crate) extra_dev_inos: BTreeSet<(u64, u64)>,
     /// Pipe inodes already open in the supervisor (across all fds).
     pub(crate) pipe_inodes: BTreeSet<u64>,
 }
@@ -369,10 +364,9 @@ impl InheritedFds {
                     out.extra_anon_fds.insert((fd_num, target));
                 } else {
                     if target.starts_with('/')
-                        && let Ok(meta) = fs::metadata(entry.path())
+                        && let Ok(file) = sys::stat_cached(&entry.path())
                     {
-                        let (maj, min) = split_dev(meta.dev());
-                        out.extra_dev_inos.insert((maj, min, meta.ino()));
+                        out.extra_dev_inos.insert(file.id);
                     }
                     out.extra_targets.insert(target);
                 }
@@ -402,10 +396,10 @@ impl InheritedFds {
             return true;
         }
         if target.starts_with('/')
-            && let Ok(meta) = fs::metadata(fd_path)
+            && !self.extra_dev_inos.is_empty()
+            && let Ok(file) = sys::stat_cached(fd_path)
         {
-            let (maj, min) = split_dev(meta.dev());
-            return self.extra_dev_inos.contains(&(maj, min, meta.ino()));
+            return self.extra_dev_inos.contains(&file.id);
         }
         false
     }
@@ -439,7 +433,7 @@ pub(crate) fn inspect_resources(
     }
 
     let mut socket_inodes = BTreeSet::new();
-    let mut file_dev_inos: BTreeMap<(u64, u64, u64), String> = BTreeMap::new();
+    let mut locks: BTreeMap<FileLock, String> = BTreeMap::new();
     let mut has_open_stdio = false;
     let mut has_dev_null_stdio = false;
     let mut fd_dir_ok = false;
@@ -472,9 +466,16 @@ pub(crate) fn inspect_resources(
                 if is_stdio_stream(&target) {
                     has_open_stdio = true;
                 }
-            } else if inherited
-                .is_some_and(|inh| inh.is_inherited_extra(fd_num, &entry.path(), &target))
-            {
+            }
+            let was_open =
+                inherited.is_some_and(|inh| inh.is_inherited_extra(fd_num, &entry.path(), &target));
+            if target.starts_with('/') {
+                let fd = fd_name.to_string_lossy();
+                for lock in locks_through(p, &fd, was_open, &mut out.inspection_complete) {
+                    locks.insert(lock, target.clone());
+                }
+            }
+            if was_open {
                 out.inherited_fds = out.inherited_fds.saturating_add(1);
                 continue;
             }
@@ -485,7 +486,6 @@ pub(crate) fn inspect_resources(
                 &mut out,
                 details.as_mut(),
                 &mut socket_inodes,
-                &mut file_dev_inos,
             );
         }
     } else {
@@ -498,17 +498,7 @@ pub(crate) fn inspect_resources(
         out.listening_ports = listening_ports(task, &socket_inodes, &mut out.inspection_complete);
     }
 
-    if let Some(raw_locks) = inspected("/proc/locks", TABLE_PROC_MAX, &mut out.inspection_complete)
-    {
-        let locks_text = String::from_utf8_lossy(&raw_locks);
-        let (total, flocks, lock_details) =
-            parse_proc_locks(&locks_text, p.pid, &file_dev_inos, include_details);
-        out.open_locks = total;
-        out.flock_locks = flocks;
-        if let Some(d) = details.as_mut() {
-            d.locks = lock_details;
-        }
-    }
+    record_locks(&locks, &mut out, details.as_mut());
 
     if let Some(d) = details.as_mut() {
         for items in [
@@ -531,6 +521,22 @@ pub(crate) fn inspect_resources(
         };
     }
     out
+}
+
+fn record_locks(
+    locks: &BTreeMap<FileLock, String>,
+    out: &mut ResourceForensics,
+    details: Option<&mut ResourceDetails>,
+) {
+    out.open_locks = locks.len();
+    out.flock_locks = locks.keys().filter(|lock| lock.kind == "FLOCK").count();
+    out.inspection_complete &= fdinfo_names_locks();
+    if let Some(d) = details {
+        d.locks = locks
+            .iter()
+            .map(|(lock, path)| format!("{} {} {path}", lock.kind, lock.access))
+            .collect();
+    }
 }
 
 fn listening_ports(pid: u32, socket_inodes: &BTreeSet<u64>, complete: &mut bool) -> Vec<String> {
@@ -560,7 +566,6 @@ fn classify_fd(
     out: &mut ResourceForensics,
     details: Option<&mut ResourceDetails>,
     socket_inodes: &mut BTreeSet<u64>,
-    file_dev_inos: &mut BTreeMap<(u64, u64, u64), String>,
 ) {
     if let Some(ino) = parse_socket_inode(target) {
         out.open_sockets = out.open_sockets.saturating_add(1);
@@ -579,29 +584,16 @@ fn classify_fd(
     }
     if target.ends_with(" (deleted)") && target.starts_with('/') {
         out.deleted_files = out.deleted_files.saturating_add(1);
-        record_dev_ino(fd_path, target, file_dev_inos);
         if let Some(d) = details {
             d.deleted_files.push(target.to_owned());
         }
         return;
     }
-    if target.starts_with('/')
-        && let Ok(meta) = fs::metadata(fd_path)
-        && meta.is_file()
-    {
+    if target.starts_with('/') && sys::stat_cached(fd_path).is_ok_and(|file| file.is_file) {
         out.regular_files = out.regular_files.saturating_add(1);
-        let (maj, min) = split_dev(meta.dev());
-        file_dev_inos.insert((maj, min, meta.ino()), target.to_owned());
         if let Some(d) = details {
             d.regular_files.push(target.to_owned());
         }
-    }
-}
-
-fn record_dev_ino(fd_path: &Path, target: &str, map: &mut BTreeMap<(u64, u64, u64), String>) {
-    if let Ok(meta) = fs::metadata(fd_path) {
-        let (maj, min) = split_dev(meta.dev());
-        map.insert((maj, min, meta.ino()), target.to_owned());
     }
 }
 
@@ -686,151 +678,175 @@ fn decode_proc_ipv6(hex: &str) -> Option<Ipv6Addr> {
     Some(Ipv6Addr::from(octets))
 }
 
-/// Parses `/proc/locks` for held locks owned by `pid` (or inherited
-/// `FLOCK`/`OFDLCK` locks matching an open regular file descriptor of `pid`).
-///
-/// Returns `(total_locks, flock_locks, optional_details)`.
-pub(crate) fn parse_proc_locks(
-    text: &str,
-    pid: u32,
-    file_dev_inos: &BTreeMap<(u64, u64, u64), String>,
-    include_details: bool,
-) -> (usize, usize, Vec<String>) {
-    let mut total = 0usize;
-    let mut flocks = 0usize;
-    let mut details = Vec::new();
-    for line in text.lines() {
-        let mut it = line.split_whitespace();
-        let Some(_ordinal) = it.next() else { continue };
-        let Some(kind) = it.next() else { continue };
-        // `1: -> POSIX ...` indicates a process blocked waiting on a lock, not holding it.
-        if kind == "->" {
-            continue;
-        }
-        let Some(_mode) = it.next() else { continue };
-        let Some(access) = it.next() else { continue };
-        let Some(owner_str) = it.next() else { continue };
-        let Some(dev_ino_str) = it.next() else {
-            continue;
-        };
-        let owner_matches = owner_str.parse::<u32>().ok() == Some(pid);
-        let dev_ino = parse_lock_dev_ino(dev_ino_str);
-        let inherited_match = !owner_matches
-            && matches!(kind, "FLOCK" | "OFDLCK")
-            && dev_ino.is_some_and(|key| file_dev_inos.contains_key(&key));
-        if !owner_matches && !inherited_match {
-            continue;
-        }
-        total = total.saturating_add(1);
-        if kind == "FLOCK" {
-            flocks = flocks.saturating_add(1);
-        }
-        if include_details {
-            let path = dev_ino
-                .and_then(|key| file_dev_inos.get(&key))
-                .map_or(dev_ino_str, String::as_str);
-            details.push(format!("{kind} {access} {path}"));
-        }
-    }
-    (total, flocks, details)
-}
+/// A file as the lock tables name it: the two device numbers of its file system
+/// and its inode. `stat` gives other device numbers on btrfs, and on the
+/// layered file system of a container.
+pub(crate) type FileId = (u64, u64, u64);
 
-fn parse_lock_dev_ino(s: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = s.split(':');
-    let maj = u64::from_str_radix(parts.next()?, 16).ok()?;
-    let min = u64::from_str_radix(parts.next()?, 16).ok()?;
-    let ino = parts.next()?.parse::<u64>().ok()?;
-    Some((maj, min, ino))
-}
-
-/// One parsed line of `/proc/locks` (either a held lock or a `->` waiter).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ProcLockEntry {
-    pub(crate) waiting: bool,
+/// A file lock, held or asked for, as `/proc/locks` and the `lock:` lines of
+/// `/proc/<pid>/fdinfo/<fd>` describe it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct FileLock {
+    /// `FLOCK`, `POSIX`, `OFDLCK`, `LEASE` and so on.
     pub(crate) kind: String,
-    pub(crate) owner_pid: Option<u32>,
-    pub(crate) dev_ino: (u64, u64, u64),
+    /// `READ` or `WRITE`.
+    pub(crate) access: String,
+    /// The process that asked for it. A lock lives as long as the open file it
+    /// was taken through, so that process may have ended or let go of the file.
+    pub(crate) taker: Option<u32>,
+    pub(crate) file: FileId,
+    /// First and last byte.
+    pub(crate) range: (u64, u64),
+}
+
+impl FileLock {
+    /// Reads the words behind the number of a line.
+    fn parse<'a>(mut words: impl Iterator<Item = &'a str>) -> Option<Self> {
+        let kind = words.next()?.to_owned();
+        let _mode = words.next()?;
+        let access = words.next()?.to_owned();
+        // 0 stands for a process this PID namespace cannot see, -1 for none.
+        let taker = words.next()?.parse().ok().filter(|pid| *pid != 0);
+        let mut file = words.next()?.split(':');
+        let major = u64::from_str_radix(file.next()?, 16).ok()?;
+        let minor = u64::from_str_radix(file.next()?, 16).ok()?;
+        let inode = file.next()?.parse().ok()?;
+        let first = words.next()?.parse().ok()?;
+        let last = match words.next()? {
+            "EOF" => u64::MAX,
+            byte => byte.parse().ok()?,
+        };
+        Some(Self {
+            kind,
+            access,
+            taker,
+            file: (major, minor, inode),
+            range: (first, last),
+        })
+    }
+
+    /// True when this lock, once held, keeps the request `asked` waiting.
+    /// `flock(2)` and `fcntl(2)` locks do not see each other.
+    fn blocks(&self, asked: &Self) -> bool {
+        let same_family = match self.kind.as_str() {
+            "FLOCK" => asked.kind == "FLOCK",
+            "POSIX" | "OFDLCK" => matches!(asked.kind.as_str(), "POSIX" | "OFDLCK"),
+            _ => false,
+        };
+        same_family
+            && self.file == asked.file
+            && (self.access == "WRITE" || asked.access == "WRITE")
+            && self.range.0 <= asked.range.1
+            && asked.range.0 <= self.range.1
+    }
+}
+
+/// The locks held through one open file, from its `fdinfo`.
+fn parse_fd_locks(fdinfo: &str) -> Vec<FileLock> {
+    fdinfo
+        .lines()
+        .filter_map(|line| FileLock::parse(line.strip_prefix("lock:")?.split_whitespace().skip(1)))
+        .collect()
+}
+
+/// Whether this kernel names locks in `fdinfo`, as Linux does since 4.1. A lock
+/// of our own on a file under `/proc`, which nobody else can wait for, tells.
+fn fdinfo_names_locks() -> bool {
+    let Ok(own) = fs::File::open("/proc/self/status") else {
+        return false;
+    };
+    own.try_lock_shared().is_ok()
+        && read_bounded(
+            format!("/proc/self/fdinfo/{}", own.as_raw_fd()),
+            TABLE_PROC_MAX,
+        )
+        .is_some_and(|raw| !parse_fd_locks(&String::from_utf8_lossy(&raw)).is_empty())
+}
+
+/// One line of `/proc/locks`: a lock that is held, or a request (`->`) that
+/// waits for one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TableLock {
+    pub(crate) waiting: bool,
+    pub(crate) lock: FileLock,
 }
 
 /// Parses every held and waiting entry in `/proc/locks`.
-pub(crate) fn parse_all_proc_locks(text: &str) -> Vec<ProcLockEntry> {
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let mut it = line.split_whitespace();
-        let Some(_ordinal) = it.next() else { continue };
-        let Some(first) = it.next() else { continue };
-        let (waiting, kind) = if first == "->" {
-            let Some(k) = it.next() else { continue };
-            (true, k)
-        } else {
-            (false, first)
-        };
-        let Some(_mode) = it.next() else { continue };
-        let Some(_access) = it.next() else { continue };
-        let Some(owner_str) = it.next() else { continue };
-        let Some(dev_ino_str) = it.next() else {
-            continue;
-        };
-        let Some(dev_ino) = parse_lock_dev_ino(dev_ino_str) else {
-            continue;
-        };
-        out.push(ProcLockEntry {
-            waiting,
-            kind: kind.to_owned(),
-            owner_pid: owner_str.parse::<u32>().ok(),
-            dev_ino,
-        });
-    }
-    out
+pub(crate) fn parse_lock_table(text: &str) -> Vec<TableLock> {
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace().skip(1).peekable();
+            let waiting = words.next_if_eq(&"->").is_some();
+            let lock = FileLock::parse(words)?;
+            Some(TableLock { waiting, lock })
+        })
+        .collect()
 }
 
-/// Reads and parses `/proc/locks` (bounded).
-pub(crate) fn read_proc_locks() -> Vec<ProcLockEntry> {
-    read_bounded("/proc/locks", TABLE_PROC_MAX).map_or_else(Vec::new, |raw| {
-        parse_all_proc_locks(&String::from_utf8_lossy(&raw))
+/// The device numbers of the mount `id`, from `/proc/<pid>/mountinfo`.
+fn mount_device(mountinfo: &str, id: u64) -> Option<(u64, u64)> {
+    mountinfo.lines().find_map(|line| {
+        let mut words = line.split(' ');
+        if words.next()?.parse() != Ok(id) {
+            return None;
+        }
+        let (major, minor) = words.nth(1)?.split_once(':')?;
+        Some((major.parse().ok()?, minor.parse().ok()?))
     })
 }
 
-/// Reads `(major, minor, ino)` for `/proc/<pid>/fd/<fd>`.
-pub(crate) fn read_fd_dev_ino(pid: u32, fd: u32) -> Option<(u64, u64, u64)> {
-    let meta = fs::metadata(format!("/proc/{pid}/fd/{fd}")).ok()?;
-    let (maj, min) = split_dev(meta.dev());
-    Some((maj, min, meta.ino()))
+/// The file behind one descriptor, as the lock tables name it.
+fn file_of_fd(task: u32, fd: u32) -> Option<FileId> {
+    let raw = read_bounded(format!("/proc/{task}/fdinfo/{fd}"), TABLE_PROC_MAX)?;
+    let info = String::from_utf8_lossy(&raw);
+    let field = |name: &str| {
+        info.lines()
+            .find_map(|line| line.strip_prefix(name)?.trim().parse::<u64>().ok())
+    };
+    let mounts = read_bounded(format!("/proc/{task}/mountinfo"), TABLE_PROC_MAX)?;
+    let (major, minor) = mount_device(&String::from_utf8_lossy(&mounts), field("mnt_id:")?)?;
+    // Linux before 5.14 leaves the inode out.
+    let inode = field("ino:").or_else(|| {
+        let path = format!("/proc/{task}/fd/{fd}");
+        Some(sys::stat_cached(Path::new(&path)).ok()?.inode)
+    })?;
+    Some((major, minor, inode))
 }
 
-/// Collects `(major, minor, ino)` for non-inherited filesystem fds open in `pid`.
-pub(crate) fn read_open_file_inodes(
-    pid: u32,
-    inherited: &InheritedFds,
-) -> BTreeSet<(u64, u64, u64)> {
-    let mut out = BTreeSet::new();
-    let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) else {
-        return out;
+/// The locks a process holds through its descriptor `fd`. A file that the
+/// caller passed down can carry a lock of the caller, which stays when this
+/// process ends, so there only what the process took itself counts.
+fn locks_through(p: &Proc, fd: &str, passed_down: bool, complete: &mut bool) -> Vec<FileLock> {
+    let path = format!("/proc/{}/fdinfo/{fd}", p.task_to_read());
+    let Some(raw) = inspected(path, TABLE_PROC_MAX, complete) else {
+        return Vec::new();
     };
-    for (scanned, entry) in entries.flatten().enumerate() {
-        if scanned >= MAX_FDS_PER_PROC {
-            break;
-        }
-        let fd_num = entry
-            .file_name()
-            .to_str()
-            .and_then(|s| s.parse::<u32>().ok());
+    let mut locks = parse_fd_locks(&String::from_utf8_lossy(&raw));
+    if passed_down {
+        locks.retain(|lock| lock.taker == Some(p.pid));
+    }
+    locks
+}
+
+/// The locks a process holds through the files it has open.
+fn held_locks(p: &Proc, inherited: &InheritedFds) -> BTreeSet<FileLock> {
+    let mut held = BTreeSet::new();
+    let Ok(entries) = fs::read_dir(format!("/proc/{}/fd", p.task_to_read())) else {
+        return held;
+    };
+    for entry in entries.flatten().take(MAX_FDS_PER_PROC) {
         let Ok(link) = fs::read_link(entry.path()) else {
             continue;
         };
         let target = link.to_string_lossy();
-        if !target.starts_with('/') {
-            continue;
-        }
-        if inherited.is_inherited_extra(fd_num, &entry.path(), &target) {
-            continue;
-        }
-        if let Ok(meta) = fs::metadata(entry.path()) {
-            let (maj, min) = split_dev(meta.dev());
-            out.insert((maj, min, meta.ino()));
+        if target.starts_with('/') {
+            let name = entry.file_name();
+            let fd = name.to_string_lossy();
+            let passed_down = inherited.is_inherited_extra(fd.parse().ok(), &entry.path(), &target);
+            held.extend(locks_through(p, &fd, passed_down, &mut true));
         }
     }
-    out
+    held
 }
 
 // ---- deadlock autopsy ----
@@ -1299,33 +1315,70 @@ fn is_wait_blocked(p: &BlockedProc) -> bool {
     matches!(p.syscall.as_deref(), Some("wait4" | "waitid")) || p.wchan.contains("do_wait")
 }
 
-fn is_lock_wait_wchan(wchan: &str) -> bool {
-    wchan.contains("locks_lock_inode_wait")
-        || wchan.contains("posix_lock_inode_wait")
-        || wchan.contains("flock_lock_inode_wait")
-        || wchan.contains("locks_lock_file_wait")
-}
-
 /// True if `p` is blocked waiting on an `flock(2)` or `fcntl(2)` file lock.
+///
+/// The kernel function it sleeps in has several names (`locks_lock_inode_wait`,
+/// `fcntl_setlk`, others for network file systems). A process that sleeps in
+/// `fcntl` waits for a lock, unless it resizes a pipe.
 pub(crate) fn is_lock_blocked(p: &BlockedProc) -> bool {
-    is_lock_wait_wchan(&p.wchan)
-        || (matches!(p.syscall.as_deref(), Some("flock")) && !p.wchan.is_empty() && p.wchan != "0")
+    let sleeps = !p.wchan.is_empty() && p.wchan != "0";
+    match p.syscall.as_deref() {
+        Some("flock") => sleeps,
+        Some("fcntl") => sleeps && !p.wchan.contains("pipe"),
+        _ => [
+            "locks_lock_inode_wait",
+            "posix_lock_inode_wait",
+            "flock_lock_inode_wait",
+            "locks_lock_file_wait",
+            "fcntl_setlk",
+        ]
+        .iter()
+        .any(|name| p.wchan.contains(name)),
+    }
 }
 
 fn is_fifo_open_blocked(p: &BlockedProc) -> bool {
     matches!(p.syscall.as_deref(), Some("openat" | "open")) && p.wchan.contains("wait_for_partner")
 }
 
-/// Lock-table context passed to [`analyze_deadlock_with_locks`].
+/// What the kernel knows about file locks, for [`analyze_deadlock_with_locks`].
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LockContext {
-    pub(crate) locks: Vec<ProcLockEntry>,
-    pub(crate) blocked_lock_inodes: BTreeMap<u32, (u64, u64, u64)>,
-    pub(crate) proc_open_inodes: BTreeMap<u32, BTreeSet<(u64, u64, u64)>>,
+    /// `/proc/locks`. In a container it leaves out every lock whose taker is
+    /// gone, with the requests that wait for it.
+    pub(crate) table: Vec<TableLock>,
+    /// The file that a blocked process asks to lock.
+    pub(crate) wanted: BTreeMap<u32, FileId>,
+    /// The locks each process holds.
+    pub(crate) held: BTreeMap<u32, BTreeSet<FileLock>>,
+}
+
+impl LockContext {
+    /// Reads the locks of `live` when one of them waits for a lock. `blocked`
+    /// holds the snapshots of `live` in the same order.
+    pub(crate) fn read(live: &[Proc], blocked: &[BlockedProc], inherited: &InheritedFds) -> Self {
+        let mut out = Self::default();
+        if !blocked.iter().any(is_lock_blocked) {
+            return out;
+        }
+        if let Some(raw) = read_bounded("/proc/locks", TABLE_PROC_MAX) {
+            out.table = parse_lock_table(&String::from_utf8_lossy(&raw));
+        }
+        for (p, snapshot) in live.iter().zip(blocked) {
+            if is_lock_blocked(snapshot)
+                && let Some(fd) = snapshot.syscall_fd
+                && let Some(file) = file_of_fd(p.task_to_read(), fd)
+            {
+                out.wanted.insert(p.pid, file);
+            }
+            out.held.insert(p.pid, held_locks(p, inherited));
+        }
+        out
+    }
 }
 
 /// Analyzes snapshotted live descendants and any subreap-held `--pipe-delay-ms`
-/// pipes to detect pipe-write/read + `wait4`/`waitid` deadlock cycles, pipe
+/// pipes to detect cycles of pipe, file lock and `wait4`/`waitid` waits, pipe
 /// stalls, `flock`/`fcntl` lock contention, and FIFO open stalls.
 #[cfg(test)]
 pub(crate) fn analyze_deadlock(
@@ -1335,7 +1388,7 @@ pub(crate) fn analyze_deadlock(
     analyze_deadlock_with_locks(procs, held_subreap_pipes, &LockContext::default())
 }
 
-/// Full deadlock analyzer incorporating `/proc/locks` correlation.
+/// Full deadlock analyzer, with who holds which file lock.
 pub(crate) fn analyze_deadlock_with_locks(
     procs: &[BlockedProc],
     held_subreap_pipes: &[(u64, &'static str)],
@@ -1374,9 +1427,11 @@ pub(crate) fn analyze_deadlock_with_locks(
         }
     }
 
-    if let Some(cycle) = find_pipe_cycle(&edges) {
-        let has_wait = cycle.iter().any(|e| e.relation == "wait_child");
-        let kind = if has_wait {
+    if let Some(cycle) = find_wait_cycle(&edges) {
+        let has = |relation: &str| cycle.iter().any(|e| e.relation == relation);
+        let kind = if has("lock_wait") {
+            "lock_wait_cycle"
+        } else if has("wait_child") {
             "pipe_wait_cycle"
         } else {
             "pipe_mutual_deadlock"
@@ -1474,7 +1529,7 @@ fn stall_summary(
                     || format!("held by external pid {to}"),
                     |peer| format!("held by pid {} ({})", peer.pid, peer.comm),
                 ),
-                None => String::from("(holder outside supervised tree)"),
+                None => String::from("(no holder found in the supervised tree)"),
             };
             Some(format!(
                 "pid {} ({}) blocked on {lock_kind} {holder}",
@@ -1519,52 +1574,64 @@ fn stall_summary(
     ("none", String::new())
 }
 
-fn resolve_lock_holders(
-    waiter_pid: u32,
-    by_pid: &BTreeMap<u32, &BlockedProc>,
-    lock_ctx: &LockContext,
-) -> Vec<u32> {
-    let target_dev_ino = lock_ctx
-        .blocked_lock_inodes
-        .get(&waiter_pid)
-        .copied()
-        .or_else(|| {
-            lock_ctx
-                .locks
-                .iter()
-                .find(|l| l.waiting && l.owner_pid == Some(waiter_pid))
-                .map(|l| l.dev_ino)
-        });
-    let Some(dev_ino) = target_dev_ino else {
-        return Vec::new();
+/// The processes that keep `waiter` waiting for a file lock.
+///
+/// Several processes can share the open file a lock belongs to. The one that
+/// took the lock speaks for them if it still has the file. Without a holder
+/// among the descendants, the waiter may block itself through a second open
+/// file, or the lock table names a process outside.
+fn resolve_lock_holders(waiter: &BlockedProc, lock_ctx: &LockContext) -> Vec<u32> {
+    let file = lock_ctx.wanted.get(&waiter.pid).copied();
+    let by_fcntl = waiter.syscall.as_deref() == Some("fcntl");
+    let requests = |ours: &dyn Fn(&FileLock) -> bool| -> Vec<FileLock> {
+        let waiting = lock_ctx.table.iter().filter(|entry| entry.waiting);
+        let locks = waiting.map(|entry| &entry.lock);
+        locks.filter(|lock| ours(lock)).cloned().collect()
     };
-    let mut holders = BTreeSet::new();
-    for entry in lock_ctx
-        .locks
-        .iter()
-        .filter(|l| !l.waiting && l.dev_ino == dev_ino)
+    let mut asked = requests(&|lock| lock.taker == Some(waiter.pid));
+    if asked.is_empty() && by_fcntl {
+        // The table does not say who asks for an open file lock.
+        asked = requests(&|lock| lock.kind == "OFDLCK" && Some(lock.file) == file);
+    }
+    if asked.is_empty()
+        && let Some(file) = file
     {
-        if let Some(owner) = entry.owner_pid
-            && owner != waiter_pid
-            && by_pid.contains_key(&owner)
-        {
-            holders.insert(owner);
-            continue;
+        asked.push(FileLock {
+            kind: String::from(if by_fcntl { "POSIX" } else { "FLOCK" }),
+            access: String::from("WRITE"),
+            taker: Some(waiter.pid),
+            file,
+            range: (0, u64::MAX),
+        });
+    }
+    let in_the_way = |lock: &FileLock| asked.iter().any(|request| lock.blocks(request));
+    let mut sharers: BTreeMap<&FileLock, BTreeSet<u32>> = BTreeMap::new();
+    for (&pid, locks) in &lock_ctx.held {
+        for lock in locks.iter().filter(|lock| in_the_way(lock)) {
+            sharers.entry(lock).or_default().insert(pid);
         }
-        // Inherited FLOCK or OFDLCK (owner exited or owner == -1): match any
-        // other live descendant that holds the same open file inode.
-        let mut matched_descendant = false;
-        for (&pid, inos) in &lock_ctx.proc_open_inodes {
-            if pid != waiter_pid && inos.contains(&dev_ino) {
-                holders.insert(pid);
-                matched_descendant = true;
+    }
+    let mut holders = BTreeSet::new();
+    for (lock, pids) in &sharers {
+        match lock.taker {
+            Some(taker) if taker != waiter.pid && pids.contains(&taker) => {
+                holders.insert(taker);
             }
+            _ => holders.extend(pids.iter().filter(|pid| **pid != waiter.pid)),
         }
-        if !matched_descendant
-            && let Some(owner) = entry.owner_pid
-            && owner != waiter_pid
-        {
-            holders.insert(owner);
+    }
+    if holders.is_empty() {
+        if sharers.is_empty() {
+            holders.extend(
+                lock_ctx
+                    .table
+                    .iter()
+                    .filter(|entry| !entry.waiting && in_the_way(&entry.lock))
+                    .filter_map(|entry| entry.lock.taker)
+                    .filter(|taker| *taker != waiter.pid),
+            );
+        } else {
+            holders.insert(waiter.pid);
         }
     }
     holders.into_iter().collect()
@@ -1616,7 +1683,7 @@ fn build_wait_edges(
             }
         }
         if is_lock_blocked(p) {
-            let holders = resolve_lock_holders(p.pid, by_pid, lock_ctx);
+            let holders = resolve_lock_holders(p, lock_ctx);
             if holders.is_empty() {
                 edges.push(WaitEdge {
                     from_pid: p.pid,
@@ -1670,8 +1737,8 @@ fn build_wait_edges(
     edges
 }
 
-/// Finds a directed wait-for cycle containing at least one pipe edge.
-fn find_pipe_cycle(edges: &[WaitEdge]) -> Option<Vec<WaitEdge>> {
+/// Finds a directed wait-for cycle through at least one pipe or file lock.
+fn find_wait_cycle(edges: &[WaitEdge]) -> Option<Vec<WaitEdge>> {
     let mut adj: BTreeMap<u32, Vec<&WaitEdge>> = BTreeMap::new();
     for e in edges {
         if e.to_pid.is_some() {
@@ -1680,7 +1747,7 @@ fn find_pipe_cycle(edges: &[WaitEdge]) -> Option<Vec<WaitEdge>> {
     }
     for start in edges
         .iter()
-        .filter(|e| e.pipe_inode.is_some() && e.to_pid.is_some())
+        .filter(|e| (e.pipe_inode.is_some() || e.relation == "lock_wait") && e.to_pid.is_some())
     {
         let mut stack: Vec<(u32, Vec<WaitEdge>)> = vec![(start.to_pid?, vec![start.clone()])];
         let mut visited = BTreeSet::new();
@@ -1731,6 +1798,20 @@ fn format_cycle_summary(cycle: &[WaitEdge], by_pid: &BTreeMap<u32, &BlockedProc>
                     .unwrap_or("read");
                 parts.push(format!(
                     "pid {} ({from_name}) blocked in {sc} on pipe:[{ino}] (write end held by {to_desc})",
+                    e.from_pid
+                ));
+            }
+            ("lock_wait", _) => {
+                let sc = from_proc
+                    .and_then(|p| p.syscall.as_deref())
+                    .unwrap_or("flock");
+                let holder = if e.to_pid == Some(e.from_pid) {
+                    String::from("it holds itself")
+                } else {
+                    format!("held by {to_desc}")
+                };
+                parts.push(format!(
+                    "pid {} ({from_name}) blocked in {sc} on a file lock {holder}",
                     e.from_pid
                 ));
             }
@@ -1938,20 +2019,91 @@ mod tests {
     }
 
     #[test]
-    fn parses_proc_locks_including_flock_and_skipping_waiters() {
-        let locks = "1: FLOCK  ADVISORY  WRITE 1234 103:01:80611012 0 EOF\n\
-                     2: -> POSIX  ADVISORY  WRITE 1234 103:01:80611012 0 EOF\n\
-                     3: OFDLCK ADVISORY  WRITE -1 103:01:999999 0 EOF\n";
-        let files = BTreeMap::from([
-            ((0x103, 1, 80_611_012), String::from("/tmp/a.lock")),
-            ((0x103, 1, 999_999), String::from("/tmp/ofd.lock")),
-        ]);
-        let (total, flocks, details) = parse_proc_locks(locks, 1234, &files, true);
-        assert_eq!((total, flocks), (2, 1));
+    fn locks_are_read_from_an_open_file_and_from_the_table() {
+        let fdinfo = "pos:\t0\nflags:\t0100001\nmnt_id:\t64\nino:\t137001558\n\
+                      lock:\t1: FLOCK  ADVISORY  WRITE 261200 103:01:137001558 0 EOF\n\
+                      lock:\t2: POSIX  ADVISORY  READ 0 103:01:137001558 100 109\n\
+                      lock:\t3: OFDLCK ADVISORY  WRITE -1 103:01:137001558 5 5\n\
+                      lock:\t4: LEASE  ACTIVE    READ 77 103:01:137001558 0 EOF\n\
+                      lock:\t5: POSIX  *NOINODE* READ 77 <none>:0 0 EOF\n\
+                      clock: 6: FLOCK  ADVISORY  WRITE 1 103:01:1 0 EOF\n";
+        let locks = parse_fd_locks(fdinfo);
+        let short: Vec<_> = locks
+            .iter()
+            .map(|l| (l.kind.as_str(), l.access.as_str(), l.taker, l.range))
+            .collect();
         assert_eq!(
-            details,
-            vec!["FLOCK WRITE /tmp/a.lock", "OFDLCK WRITE /tmp/ofd.lock"]
+            short,
+            [
+                ("FLOCK", "WRITE", Some(261_200), (0, u64::MAX)),
+                ("POSIX", "READ", None, (100, 109)),
+                ("OFDLCK", "WRITE", None, (5, 5)),
+                ("LEASE", "READ", Some(77), (0, u64::MAX)),
+            ]
         );
+        assert!(locks.iter().all(|l| l.file == (0x103, 1, 137_001_558)));
+
+        let table = parse_lock_table(
+            "1: FLOCK  ADVISORY  WRITE 1234 00:2e:55 0 EOF\n\
+             1: -> FLOCK  ADVISORY  READ 1235 00:2e:55 0 EOF\n\
+             1:  -> FLOCK  ADVISORY  WRITE 1236 00:2e:55 0 EOF\n\
+             2: POSIX  ADVISORY  WRITE 9 00:2e\n\nnoise\n",
+        );
+        let short: Vec<_> = table.iter().map(|l| (l.waiting, l.lock.taker)).collect();
+        assert_eq!(
+            short,
+            [(false, Some(1234)), (true, Some(1235)), (true, Some(1236))]
+        );
+    }
+
+    #[test]
+    fn a_mount_gives_the_device_that_the_lock_table_shows() {
+        let mountinfo = "\
+64 29 259:1 / /home rw,relatime shared:31 - ext4 /dev/nvme0n1p1 rw
+387 64 0:77 / / rw - overlay overlay rw,lowerdir=/64 0:1 x
+640 29 8:1 / /mnt rw - btrfs /dev/sda1 rw
+641 29 damaged / /mnt rw
+";
+        assert_eq!(mount_device(mountinfo, 64), Some((259, 1)));
+        assert_eq!(mount_device(mountinfo, 387), Some((0, 77)));
+        assert_eq!(mount_device(mountinfo, 640), Some((8, 1)));
+        assert_eq!(mount_device(mountinfo, 641), None);
+        assert_eq!(mount_device(mountinfo, 6), None);
+    }
+
+    #[test]
+    fn a_file_the_caller_had_open_is_known_under_a_new_name() {
+        let file = fs::File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+        let own = format!("/proc/self/fd/{}", file.as_raw_fd());
+        let inherited = InheritedFds::snapshot_self();
+        let known = |path: &str| inherited.is_inherited_extra(Some(9), Path::new(path), "/renamed");
+        assert!(known(&own));
+        assert!(!known(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")));
+        assert!(!known("/nonexistent"));
+    }
+
+    #[test]
+    fn our_own_lock_is_found_through_our_own_descriptor() {
+        assert!(fdinfo_names_locks(), "this kernel names locks in fdinfo");
+        let path = std::env::temp_dir().join(format!("subreap-own-lock-{}", std::process::id()));
+        let file = fs::File::create(&path).expect("create a file");
+        file.lock().expect("lock it");
+        let me = read_proc(std::process::id()).expect("own entry");
+        let held = held_locks(&me, &InheritedFds::default());
+        let id = file_of_fd(me.pid, u32::try_from(file.as_raw_fd()).unwrap()).expect("own file");
+        assert!(
+            held.iter()
+                .any(|l| l.kind == "FLOCK" && l.taker == Some(me.pid) && l.file == id),
+            "{id:?} {held:?}"
+        );
+
+        // Through a file the caller had open, a lock of our own still counts.
+        let mut inherited = InheritedFds::default();
+        inherited
+            .extra_targets
+            .insert(path.to_string_lossy().into_owned());
+        assert!(held_locks(&me, &inherited).iter().any(|l| l.file == id));
+        fs::remove_file(&path).ok();
     }
 
     #[test]
@@ -2219,38 +2371,49 @@ mod tests {
         }
     }
 
+    fn lock(kind: &str, access: &str, taker: Option<u32>, inode: u64) -> FileLock {
+        FileLock {
+            kind: kind.into(),
+            access: access.into(),
+            taker,
+            file: (0, 0x2e, inode),
+            range: (0, u64::MAX),
+        }
+    }
+
+    fn holds(entries: &[(u32, &FileLock)]) -> BTreeMap<u32, BTreeSet<FileLock>> {
+        let mut held = BTreeMap::<u32, BTreeSet<FileLock>>::new();
+        for (pid, lock) in entries {
+            held.entry(*pid).or_default().insert((*lock).clone());
+        }
+        held
+    }
+
     #[test]
     fn flock_contention_takes_priority_over_wait_stall() {
-        let locks_text = "\
-1: FLOCK  ADVISORY  WRITE 100 00:2e:55555 0 EOF
-1: -> FLOCK  ADVISORY  WRITE 101 00:2e:55555 0 EOF
-2: OFDLCK ADVISORY  WRITE -1 00:2e:66666 0 EOF
-";
-        let entries = parse_all_proc_locks(locks_text);
-        assert_eq!(entries.len(), 3);
-        assert!(!entries[0].waiting && entries[0].owner_pid == Some(100));
-        assert!(entries[1].waiting && entries[1].owner_pid == Some(101));
-        assert!(!entries[2].waiting && entries[2].owner_pid.is_none());
-
+        let table = parse_lock_table(
+            "1: FLOCK  ADVISORY  WRITE 100 00:2e:55555 0 EOF\n\
+             1: -> FLOCK  ADVISORY  WRITE 101 00:2e:55555 0 EOF\n\
+             2: OFDLCK ADVISORY  WRITE -1 00:2e:66666 0 EOF\n",
+        );
         let mut parent = blocked_fixture(99, 1, "sh", "wait4", "do_wait");
         parent.wait_target_pid = Some(101);
         let holder = blocked_fixture(100, 99, "flock", "wait4", "do_wait");
+        let sharer = blocked_fixture(102, 100, "sleep", "clock_nanosleep", "hrtimer_nanosleep");
         let mut waiter = blocked_fixture(101, 99, "flock", "flock", "locks_lock_inode_wait");
         waiter.syscall_fd = Some(3);
+        let taken = lock("FLOCK", "WRITE", Some(100), 55555);
         let ctx = LockContext {
-            locks: entries,
-            blocked_lock_inodes: BTreeMap::from([(101, (0, 0x2e, 55555))]),
-            proc_open_inodes: BTreeMap::new(),
+            table,
+            wanted: BTreeMap::from([(101, (0, 0x2e, 55555))]),
+            held: holds(&[(100, &taken), (102, &taken)]),
         };
-        let autopsy = analyze_deadlock_with_locks(&[parent, holder, waiter], &[], &ctx);
+        let autopsy = analyze_deadlock_with_locks(&[parent, holder, waiter, sharer], &[], &ctx);
         assert!(autopsy.detected);
         assert_eq!(autopsy.kind, "lock_contention");
-        assert!(
-            autopsy
-                .summary
-                .contains("pid 101 (flock) blocked on flock held by pid 100 (flock)"),
-            "{}",
-            autopsy.summary
+        assert_eq!(
+            autopsy.summary,
+            "pid 101 (flock) blocked on flock held by pid 100 (flock)"
         );
         assert!(
             autopsy
@@ -2260,16 +2423,160 @@ mod tests {
         );
     }
 
+    /// Two commands wait for a lock that a process kept after the `flock`
+    /// command that took it had ended.
+    #[test]
+    fn the_holder_is_who_has_the_lock_not_who_has_the_file() {
+        let daemon = blocked_fixture(200, 99, "daemon", "clock_nanosleep", "hrtimer_nanosleep");
+        let one = blocked_fixture(201, 99, "one", "flock", "locks_lock_inode_wait");
+        let two = blocked_fixture(202, 99, "two", "flock", "locks_lock_inode_wait");
+        let left = lock("FLOCK", "WRITE", Some(150), 7);
+        let in_table = "3: FLOCK  ADVISORY  WRITE 150 00:2e:7 0 EOF\n\
+                        3: -> FLOCK  ADVISORY  WRITE 201 00:2e:7 0 EOF\n\
+                        3: -> FLOCK  ADVISORY  READ 202 00:2e:7 0 EOF\n";
+        // A container leaves the lock out of its table, so the file decides.
+        let wanted = BTreeMap::from([(201, (0, 0x2e, 7)), (202, (0, 0x2e, 7))]);
+        for (table, wanted) in [(in_table, BTreeMap::new()), ("", wanted)] {
+            let ctx = LockContext {
+                table: parse_lock_table(table),
+                wanted,
+                held: holds(&[(200, &left)]),
+            };
+            let procs = [daemon.clone(), one.clone(), two.clone()];
+            assert_eq!(
+                analyze_deadlock_with_locks(&procs, &[], &ctx).summary,
+                "pid 201 (one) blocked on flock held by pid 200 (daemon); \
+                 pid 202 (two) blocked on flock held by pid 200 (daemon)"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_lock_that_is_in_the_way_has_a_holder() {
+        let mut waiter = blocked_fixture(300, 99, "w", "fcntl", "fcntl_setlk");
+        let part = |taker, range| FileLock {
+            range,
+            ..lock("POSIX", "WRITE", Some(taker), 8)
+        };
+        let shared = lock("POSIX", "READ", Some(303), 8);
+        let other_file = lock("POSIX", "WRITE", Some(304), 9);
+        let flock = lock("FLOCK", "WRITE", Some(305), 8);
+        let lease = lock("LEASE", "WRITE", Some(306), 8);
+        let held = holds(&[
+            (301, &part(301, (0, 99))),
+            (302, &part(302, (110, 120))),
+            (303, &shared),
+            (304, &other_file),
+            (305, &flock),
+            (306, &lease),
+        ]);
+        let holders = |waiter: &BlockedProc, table: &str| {
+            let ctx = LockContext {
+                table: parse_lock_table(table),
+                wanted: BTreeMap::from([(300, (0, 0x2e, 8))]),
+                held: held.clone(),
+            };
+            resolve_lock_holders(waiter, &ctx)
+        };
+        let ask = |access: &str, range: &str| {
+            format!("9: -> POSIX  ADVISORY  {access} 300 00:2e:8 {range}\n")
+        };
+        assert_eq!(holders(&waiter, &ask("WRITE", "99 109")), [301, 303]);
+        assert_eq!(holders(&waiter, &ask("WRITE", "100 110")), [302, 303]);
+        assert_eq!(holders(&waiter, &ask("READ", "100 109")), [0; 0]);
+        assert_eq!(holders(&waiter, &ask("READ", "120 EOF")), [302]);
+        // Another thread may wait for a second file.
+        let second = "9: -> POSIX  ADVISORY  WRITE 300 00:2e:9 0 EOF\n";
+        let both = format!("{second}{}", ask("READ", "0 5"));
+        assert_eq!(holders(&waiter, &both), [301, 304]);
+        // The table names no process for a lock of an open file.
+        let open_file = "9: -> OFDLCK ADVISORY  WRITE -1 00:2e:8 115 115\n\
+                         9: -> OFDLCK ADVISORY  WRITE -1 00:2e:9 0 EOF\n";
+        assert_eq!(holders(&waiter, open_file), [302, 303]);
+        // Without a line in the table every lock of the same kind counts.
+        assert_eq!(holders(&waiter, ""), [301, 302, 303]);
+        waiter.syscall = Some("flock".into());
+        assert_eq!(holders(&waiter, ""), [305]);
+        // Someone outside took it: the table has the name.
+        let outside = "4: OFDLCK ADVISORY  WRITE -1 00:2e:10 0 EOF\n\
+                       4: FLOCK  ADVISORY  READ 77 00:2e:10 0 EOF\n\
+                       4: -> FLOCK  ADVISORY  WRITE 78 00:2e:10 0 EOF\n\
+                       4: -> FLOCK  ADVISORY  WRITE 300 00:2e:10 0 EOF\n";
+        assert_eq!(holders(&waiter, outside), [77]);
+    }
+
+    /// `flock L sh -c 'flock L true'` and a program that opens its lock file
+    /// twice never go on.
+    #[test]
+    fn a_holder_that_waits_for_the_waiter_is_a_cycle() {
+        let mut outer = blocked_fixture(400, 99, "flock", "wait4", "do_wait");
+        outer.wait_target_pid = Some(401);
+        let shell = blocked_fixture(401, 400, "sh", "wait4", "do_wait");
+        let inner = blocked_fixture(402, 401, "flock", "flock", "locks_lock_inode_wait");
+        let taken = lock("FLOCK", "WRITE", Some(400), 5);
+        let ctx = LockContext {
+            table: vec![],
+            wanted: BTreeMap::from([(402, (0, 0x2e, 5))]),
+            held: holds(&[(400, &taken), (401, &taken), (402, &taken)]),
+        };
+        let autopsy = analyze_deadlock_with_locks(&[outer, shell, inner], &[], &ctx);
+        assert!(autopsy.detected);
+        assert_eq!(autopsy.kind, "lock_wait_cycle");
+        assert_eq!(
+            autopsy.summary,
+            "pid 402 (flock) blocked in flock on a file lock held by pid 400 (flock); \
+             pid 400 (flock) blocked in wait4 waiting on pid 401 (sh); \
+             pid 401 (sh) blocked in wait4 waiting on pid 402 (flock)"
+        );
+
+        let alone = blocked_fixture(410, 99, "app", "flock", "locks_lock_inode_wait");
+        let own = lock("FLOCK", "WRITE", Some(410), 6);
+        let ctx = LockContext {
+            table: parse_lock_table(
+                "1: FLOCK  ADVISORY  WRITE 410 00:2e:6 0 EOF\n\
+                 1: -> FLOCK  ADVISORY  WRITE 410 00:2e:6 0 EOF\n",
+            ),
+            wanted: BTreeMap::new(),
+            held: holds(&[(410, &own)]),
+        };
+        let autopsy = analyze_deadlock_with_locks(&[alone], &[], &ctx);
+        assert_eq!(autopsy.kind, "lock_wait_cycle");
+        assert_eq!(
+            autopsy.summary,
+            "pid 410 (app) blocked in flock on a file lock it holds itself"
+        );
+    }
+
+    #[test]
+    fn sleeping_in_a_lock_call_is_a_wait_for_a_lock() {
+        for (call, wchan, waits) in [
+            ("flock", "locks_lock_inode_wait", true),
+            ("flock", "nfs4_proc_lock", true),
+            ("flock", "0", false),
+            ("flock", "", false),
+            ("fcntl", "fcntl_setlk", true),
+            ("fcntl", "request_wait_answer", true),
+            ("fcntl", "pipe_fcntl", false),
+            ("fcntl", "0", false),
+            ("read", "anon_pipe_read", false),
+            ("read", "locks_lock_inode_wait", true),
+            ("ioctl", "fcntl_setlk", true),
+        ] {
+            let p = blocked_fixture(1, 0, "x", call, wchan);
+            assert_eq!(is_lock_blocked(&p), waits, "{call} {wchan}");
+        }
+    }
+
     #[test]
     fn inherited_ofd_lock_and_fifo_open_are_diagnosed() {
         let parent = blocked_fixture(99, 1, "sh", "wait4", "do_wait");
         let ofd_holder = blocked_fixture(200, 99, "sleep", "clock_nanosleep", "hrtimer_nanosleep");
-        let mut ofd_waiter = blocked_fixture(201, 99, "worker", "fcntl", "posix_lock_inode_wait");
+        let mut ofd_waiter = blocked_fixture(201, 99, "worker", "fcntl", "fcntl_setlk");
         ofd_waiter.syscall_fd = Some(4);
         let ofd_ctx = LockContext {
-            locks: parse_all_proc_locks("2: OFDLCK ADVISORY WRITE -1 00:2e:66666 0 EOF\n"),
-            blocked_lock_inodes: BTreeMap::from([(201, (0, 0x2e, 66666))]),
-            proc_open_inodes: BTreeMap::from([(200, BTreeSet::from([(0, 0x2e, 66666)]))]),
+            table: parse_lock_table("2: OFDLCK ADVISORY WRITE -1 00:2e:66666 0 EOF\n"),
+            wanted: BTreeMap::from([(201, (0, 0x2e, 66666))]),
+            held: holds(&[(200, &lock("OFDLCK", "WRITE", None, 66666))]),
         };
         let ofd_autopsy =
             analyze_deadlock_with_locks(&[parent.clone(), ofd_holder, ofd_waiter], &[], &ofd_ctx);

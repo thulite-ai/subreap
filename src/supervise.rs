@@ -324,22 +324,7 @@ impl Tracker {
             .iter()
             .map(|p| procfs::snapshot_blocked_proc(p, &self.inherited_fds))
             .collect();
-        let mut lock_ctx = LockContext::default();
-        if blocked.iter().any(procfs::is_lock_blocked) {
-            lock_ctx.locks = procfs::read_proc_locks();
-            for bp in &blocked {
-                if procfs::is_lock_blocked(bp)
-                    && let Some(fd) = bp.syscall_fd
-                    && let Some(dev_ino) = procfs::read_fd_dev_ino(bp.pid, fd)
-                {
-                    lock_ctx.blocked_lock_inodes.insert(bp.pid, dev_ino);
-                }
-                let open = procfs::read_open_file_inodes(bp.pid, &self.inherited_fds);
-                if !open.is_empty() {
-                    lock_ctx.proc_open_inodes.insert(bp.pid, open);
-                }
-            }
-        }
+        let lock_ctx = LockContext::read(&live, &blocked, &self.inherited_fds);
         let autopsy = procfs::analyze_deadlock_with_locks(&blocked, held_subreap_pipes, &lock_ctx);
         if autopsy.detected {
             self.record(

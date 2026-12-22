@@ -886,7 +886,7 @@ fn endpoint(
     } else {
         let label = match relation {
             "fifo_open_wait" => "no FIFO peer",
-            "lock_wait" => "external lock holder",
+            "lock_wait" => "lock holder not found",
             _ => "subreap reader",
         };
         write!(
@@ -910,6 +910,9 @@ fn fix_hint(kind: &str) -> Option<&'static str> {
         ),
         "pipe_delay_stall" => Some(
             "Output filled the 4 KiB pipe buffer while reads were delayed. Stream output concurrently instead of buffering until exit.",
+        ),
+        "lock_wait_cycle" => Some(
+            "The holder of a file lock waits for a process that asks for the same lock. Take the lock once around the whole work, or release it before starting that process.",
         ),
         "lock_contention" => Some(
             "Processes contended on the same file lock. Release flock before waiting, use LOCK_NB with a timeout, or mark lock fds O_CLOEXEC.",
@@ -1052,6 +1055,7 @@ fn autopsy_explanation(kind: &str) -> &'static str {
     match kind {
         "pipe_wait_cycle" => "A pipe dependency closes a cycle through a child wait.",
         "pipe_mutual_deadlock" => "Pipe endpoints form a closed dependency cycle.",
+        "lock_wait_cycle" => "The holder of a file lock waits for the process that asks for it.",
         "pipe_stall" => "The opposite end is held open. Non-waiting leaves appear first.",
         "pipe_delay_stall" => "The supervisor delayed reading an output pipe.",
         "lock_contention" => "A descendant blocked acquiring a file lock held by another process.",

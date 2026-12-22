@@ -43,7 +43,7 @@ OPTIONS
     --include-inherited-fds
                          do not subtract FDs (>= 3) already open in subreap at
                          startup when counting survivor descriptors
-    --deadlock-autopsy   inspect blocked syscalls, wchan, pipes and /proc/locks
+    --deadlock-autopsy   inspect blocked syscalls, wchan, pipes and file locks
                          right before cleanup on --timeout-ms (automatic)
     --timeline           print monotonic (+  14 ms) supervisor-observed
                          lifecycle transitions (not exhaustive fork tracing)

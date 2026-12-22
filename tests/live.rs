@@ -657,14 +657,16 @@ fn a_signal_the_caller_ignores_stays_ignored_in_the_command() {
 
 // ---- what the surroundings allow ----
 
-/// Runs its arguments with `pidfd_open` answered by EPERM, as a container
-/// profile that does not know the call answers.
-const WITHOUT_PIDFD: &str = r#"
+/// Runs its arguments with `pidfd_open` and `statx` answered by EPERM, as a
+/// container profile that does not know the calls answers.
+const WITHOUT_NEW_CALLS: &str = r#"
 import ctypes, os, struct, sys
 
 LOAD, IF_EQUAL, RETURN = 0x20, 0x15, 0x06
 ERRNO_EPERM, ALLOW = 0x00050001, 0x7FFF0000
-steps = [(LOAD, 0, 0, 0), (IF_EQUAL, 0, 1, 434), (RETURN, 0, 0, ERRNO_EPERM), (RETURN, 0, 0, ALLOW)]
+PIDFD_OPEN, STATX = 434, 332 if os.uname().machine == "x86_64" else 291
+steps = [(LOAD, 0, 0, 0), (IF_EQUAL, 1, 0, PIDFD_OPEN), (IF_EQUAL, 0, 1, STATX)]
+steps += [(RETURN, 0, 0, ERRNO_EPERM), (RETURN, 0, 0, ALLOW)]
 code = ctypes.create_string_buffer(b"".join(struct.pack("HBBI", *step) for step in steps))
 program = ctypes.create_string_buffer(struct.pack("HP", len(steps), ctypes.addressof(code)))
 libc = ctypes.CDLL(None, use_errno=True)
@@ -678,9 +680,9 @@ os.execv(sys.argv[1], sys.argv[1:])
 fn orphans_are_killed_where_a_container_refuses_process_handles() {
     let dir = scratch("no-pidfd");
     let pidfile = dir.join("pid");
-    let script = "( setsid sleep 30 & echo $! > \"$PIDFILE\" )";
+    let script = "( setsid sleep 30 3>\"$PIDFILE.open\" & echo $! > \"$PIDFILE\" )";
     let out = Command::new("python3")
-        .args(["-c", WITHOUT_PIDFD, env!("CARGO_BIN_EXE_subreap")])
+        .args(["-c", WITHOUT_NEW_CALLS, env!("CARGO_BIN_EXE_subreap")])
         .args(["--json", "--kill-orphans", "--", "sh", "-c", script])
         .env("PIDFILE", &pidfile)
         .output()
@@ -689,31 +691,41 @@ fn orphans_are_killed_where_a_container_refuses_process_handles() {
     assert_eq!(out.status.code(), Some(64), "{json}");
     assert_eq!(number(&json, "killed"), 1, "{json}");
     assert_eq!(number(&json, "survivors"), 0, "{json}");
+    assert!(json.contains("\"regular_files\":1"), "{json}");
 }
+
+/// `unshare` for namespaces of our own, as a container has them. None where the
+/// system does not allow it.
+fn unshare(options: &[&str]) -> Option<Command> {
+    let program = || {
+        let mut program = Command::new("unshare");
+        program.args(["--user", "--map-root-user"]).args(options);
+        program
+    };
+    if program().arg("true").status().is_ok_and(|s| s.success()) {
+        return Some(program());
+    }
+    eprintln!("skipped: no new namespace may be made here");
+    None
+}
+
+/// A PID namespace with a `/proc` that shows it.
+const CONTAINER: [&str; 3] = ["--pid", "--fork", "--mount-proc"];
 
 #[test]
 fn a_process_table_of_another_namespace_is_refused() {
-    let within = |options: &[&str], command: &[&str]| {
-        Command::new("unshare")
-            .args(["--user", "--map-root-user", "--pid", "--fork"])
-            .args(options)
-            .args(command)
-            .output()
-    };
-    let allowed =
-        |options: &[&str]| within(options, &["true"]).is_ok_and(|out| out.status.success());
-    if !allowed(&["--mount-proc"]) {
-        eprintln!("skipped: no new PID namespace may be made here");
-        return;
-    }
     let subreap = [env!("CARGO_BIN_EXE_subreap"), "--", "echo", "ran"];
+    let Some(mut inside) = unshare(&CONTAINER) else {
+        return;
+    };
     // The numbers in `/proc` are those of the namespace outside.
-    let out = within(&[], &subreap).expect("run unshare");
+    let mut outside = unshare(&["--pid", "--fork"]).expect("less than before");
+    let out = outside.args(subreap).output().expect("run unshare");
     assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
     assert!(stderr_text(&out).contains("another PID namespace"));
     assert!(out.stdout.is_empty(), "the command must not start");
 
-    let out = within(&["--mount-proc"], &subreap).expect("run unshare");
+    let out = inside.args(subreap).output().expect("run unshare");
     assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
     assert_eq!(out.stdout, b"ran\n");
 }
@@ -1376,6 +1388,128 @@ fn held_resource_forensics_reports_listening_port_flock_and_hides_paths_by_defau
         "{json2}"
     );
     assert!(gone(pid_from(&pidfile)));
+}
+
+/// Mounts a file system of its own and leaves two processes: one with a file
+/// open there, and the server, which hangs when it is asked about that file.
+const HUNG_FILE_SYSTEM_PY: &str = r#"
+import ctypes, os, struct, sys, time
+fuse, mount = os.open("/dev/fuse", os.O_RDWR), os.environ["MOUNT"]
+libc = ctypes.CDLL(None, use_errno=True)
+how = f"fd={fuse},rootmode=40000,user_id=0,group_id=0"
+if libc.mount(b"hung", mount.encode(), b"fuse", 0, how.encode()) != 0:
+    sys.exit("mount: " + os.strerror(ctypes.get_errno()))
+LOOKUP, GETATTR, OPEN, INIT = 1, 3, 14, 26
+def attributes(node):
+    mode, size = (0o40755, 0) if node == 1 else (0o100644, 5)
+    return struct.pack("<6Q10I", node, size, 1, 0, 0, 0, 0, 0, 0, mode, 1, 0, 0, 0, 4096, 0)
+def serve():
+    while True:
+        _, op, request, node = struct.unpack_from("<IIQQ", os.read(fuse, 1 << 20))
+        if op == GETATTR and node != 1:
+            break
+        answer = {
+            INIT: struct.pack("<4I2H2I2H8I", 7, 31, 65536, 0, 8, 8, 65536, 1, 1, *[0] * 9),
+            LOOKUP: struct.pack("<4Q2I", 2, 1, 0, 0, 0, 0) + attributes(2),
+            GETATTR: struct.pack("<Q2I", 0, 0, 0) + attributes(node),
+            OPEN: struct.pack("<Q2I", 1, 0, 0),
+        }.get(op, b"")
+        head = struct.pack("<IiQ", 16 + len(answer), 0 if answer else -38, request)
+        os.write(fuse, head + answer)
+    time.sleep(20)
+for work in [serve, lambda: time.sleep(20)]:
+    if os.fork() == 0:
+        work()
+        os._exit(0)
+    if work is serve:
+        file = os.open(mount + "/file", os.O_RDONLY)
+        os.close(fuse)
+"#;
+
+#[test]
+fn a_file_system_that_hangs_does_not_hang_the_audit() {
+    let dir = scratch("hung-files");
+    let mount = |command: &mut Command| {
+        let program = ["python3", "-c", HUNG_FILE_SYSTEM_PY];
+        let started = Instant::now();
+        let out = command
+            .args(program)
+            .env("MOUNT", &dir)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run python3");
+        (out, started.elapsed())
+    };
+    let Some(mut inside) = unshare(&["--mount"]) else {
+        return;
+    };
+    inside.args([env!("CARGO_BIN_EXE_subreap"), "--json", "--kill-orphans"]);
+    let (out, took) = mount(inside.arg("--"));
+    if out.status.code() == Some(1) && !Path::new("/dev/fuse").exists() {
+        eprintln!("skipped: no user-space file systems here");
+        return;
+    }
+    let (human, json) = split_report(&out);
+    assert_eq!(out.status.code(), Some(64), "{human}");
+    assert!(took < Duration::from_secs(10), "{took:?}\n{human}");
+    assert_eq!(number(&json, "leaked_live"), 2, "{human}");
+    assert_eq!(number(&json, "survivors"), 0, "{human}");
+    assert!(json.contains("\"regular_files\":1"), "{json}");
+}
+
+/// The first process keeps a lock that a `flock` command took for it. The second
+/// has the same file open and no lock.
+const LOCK_LEFT_BEHIND: &str = "exec 9>\"$LOCKFILE\"; flock 9; sleep 30 & exec 9>&-; \
+                                exec 8<\"$LOCKFILE\"; tail -f /dev/null &";
+
+#[test]
+fn a_lock_left_behind_is_found_with_the_process_that_holds_it() {
+    let dir = scratch("lock-left");
+    let lockfile = dir.join("left.lock");
+    let args = ["--json", "--show-resources", "--kill-orphans", "--", "sh"];
+    let check = |mut command: Command| {
+        let out = command
+            .args(args)
+            .args(["-c", LOCK_LEFT_BEHIND])
+            .env("LOCKFILE", &lockfile)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run subreap");
+        let (human, json) = split_report(&out);
+        assert_eq!(out.status.code(), Some(64), "{human}");
+        let line = |comm: &str| {
+            human
+                .lines()
+                .find(|l| l.contains(&format!("comm {comm} ")))
+                .unwrap_or_else(|| panic!("no {comm} in\n{human}"))
+        };
+        assert!(line("sleep").contains(", 1 flock, "), "{human}");
+        assert!(!line("tail").contains("lock"), "{human}");
+        assert_eq!(human.matches("locks=[FLOCK WRITE ").count(), 1, "{human}");
+        assert_eq!(json.matches("\"open_locks\":1").count(), 1, "{json}");
+        assert_eq!(json.matches("\"open_locks\":0").count(), 1, "{json}");
+        // `tail` also has a device open.
+        assert_eq!(json.matches("\"regular_files\":1,").count(), 2, "{json}");
+    };
+    check(command(&[]));
+    // Inside, `/proc/locks` says nothing about a lock whose taker is gone.
+    if let Some(mut inside) = unshare(&CONTAINER) {
+        inside.arg(env!("CARGO_BIN_EXE_subreap"));
+        check(inside);
+    }
+
+    // The lock of a caller that runs subreap under `flock` is not the orphan's.
+    let out = Command::new("flock")
+        .arg(&lockfile)
+        .arg(env!("CARGO_BIN_EXE_subreap"))
+        .args(["--json", "--kill-orphans", "--", "sh", "-c", "sleep 30 &"])
+        .stdin(Stdio::null())
+        .output()
+        .expect("run flock");
+    let json = report(&out);
+    assert_eq!(out.status.code(), Some(64), "{json}");
+    assert!(json.contains("\"inherited_fds\":1"), "{json}");
+    assert!(json.contains("\"open_locks\":0"), "{json}");
 }
 
 const PIPE_DEADLOCK_PY: &str = r#"
@@ -2393,6 +2527,82 @@ fn examples_flock_contention_diagnoses_lock_contention_and_marks_sleep_as_sleepi
     assert!(page.contains("Resource timeline") && page.contains("Waiting process"));
     assert!(page.contains("Lock holder") && page.contains("Resource snapshot"));
     assert!(page.contains(r#"class="node sleeping""#));
+}
+
+/// One process holds the end of a file with `fcntl`, one the start. The parent
+/// wants the end.
+const RECORD_LOCKS_PY: &str = r#"
+import fcntl, os, sys, time
+ready, told = os.pipe()
+def hold(name, start):
+    if os.fork() == 0:
+        open("/proc/self/comm", "w").write(name)
+        f = open(os.environ["LOCKFILE"], "r+")
+        fcntl.lockf(f, fcntl.LOCK_EX, 10, start)
+        os.write(told, b".")
+        time.sleep(30)
+open(os.environ["LOCKFILE"], "w").close()
+hold("start", 0)
+hold("end", 100)
+while len(os.read(ready, 1)) + len(os.read(ready, 1)) != 2:
+    pass
+fcntl.lockf(open(os.environ["LOCKFILE"], "r+"), fcntl.LOCK_EX, 1, 105)
+"#;
+
+#[test]
+fn a_wait_for_a_file_lock_names_its_holder() {
+    let dir = scratch("lock-waits");
+    let lockfile = dir.join("wait.lock");
+    let nested = "flock \"$LOCKFILE\" sh -c 'flock \"$LOCKFILE\" true; true'";
+    let left = "exec 9>\"$LOCKFILE\"; flock 9; sleep 30 & exec 9>&-; \
+                flock \"$LOCKFILE\" true & flock \"$LOCKFILE\" true & wait";
+    let check = |program: &[&str], kind: &str, expected: &[&str]| {
+        let args = ["--timeout-ms", "900", "--kill-orphans", "--"];
+        let mut runs = vec![command(&[])];
+        runs.extend(unshare(&CONTAINER).map(|mut inside| {
+            inside.arg(env!("CARGO_BIN_EXE_subreap"));
+            inside
+        }));
+        for mut run in runs {
+            let out = run
+                .args(args)
+                .args(program)
+                .env("LOCKFILE", &lockfile)
+                .stdin(Stdio::null())
+                .output()
+                .expect("run subreap");
+            let text = stderr_text(&out);
+            assert_eq!(out.status.code(), Some(65), "{text}");
+            let autopsy = text
+                .lines()
+                .find_map(|l| l.split_once("DEADLOCK AUTOPSY "))
+                .unwrap_or_else(|| panic!("no autopsy in\n{text}"))
+                .1;
+            // Without the numbers, which differ from run to run.
+            let words: Vec<_> = autopsy
+                .split(' ')
+                .filter(|w| !w.bytes().all(|b| b.is_ascii_digit()))
+                .collect();
+            let expected = format!("({kind}): {}", expected.join("; "));
+            assert_eq!(words.join(" "), expected, "{text}");
+        }
+    };
+    check(
+        &["python3", "-c", RECORD_LOCKS_PY],
+        "lock_contention",
+        &["pid (python3) blocked on fcntl lock held by pid (end)"],
+    );
+    check(
+        &["sh", "-c", nested],
+        "lock_wait_cycle",
+        &[
+            "pid (flock) blocked in flock on a file lock held by pid (flock)",
+            "pid (flock) blocked in wait4 waiting on pid (sh)",
+            "pid (sh) blocked in wait4 waiting on pid (flock)",
+        ],
+    );
+    let waits = "pid (flock) blocked on flock held by pid (sleep)";
+    check(&["sh", "-c", left], "lock_contention", &[waits, waits]);
 }
 
 #[test]
