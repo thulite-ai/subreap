@@ -1544,18 +1544,22 @@ fn a_lock_left_behind_is_found_with_the_process_that_holds_it() {
         check(inside);
     }
 
-    // The lock of a caller that runs subreap under `flock` is not the orphan's.
-    let out = Command::new("flock")
-        .arg(&lockfile)
-        .arg(env!("CARGO_BIN_EXE_subreap"))
-        .args(["--json", "--kill-orphans", "--", "sh", "-c", "sleep 30 &"])
-        .stdin(Stdio::null())
-        .output()
-        .expect("run flock");
-    let json = report(&out);
-    assert_eq!(out.status.code(), Some(64), "{json}");
-    assert!(json.contains("\"inherited_fds\":1"), "{json}");
-    assert!(json.contains("\"open_locks\":0"), "{json}");
+    // The lock of a caller that runs subreap under `flock` is not the orphan's. The
+    // caller of this test can pass files of its own on, as `make` does.
+    let inherited = |mut command: Command| {
+        let out = command
+            .args(["--json", "--kill-orphans", "--", "sh", "-c", "sleep 30 &"])
+            .stdin(Stdio::null())
+            .output()
+            .expect("run subreap");
+        let json = report(&out);
+        assert_eq!(out.status.code(), Some(64), "{json}");
+        assert!(json.contains("\"open_locks\":0"), "{json}");
+        number(&json, "inherited_fds")
+    };
+    let mut locked = Command::new("flock");
+    locked.arg(&lockfile).arg(env!("CARGO_BIN_EXE_subreap"));
+    assert_eq!(inherited(locked), inherited(command(&[])) + 1);
 
     // A lock on the same file, taken through an open of its own, is.
     let own = "exec 9>&-; flock \"$LOCKFILE\" sh -c 'echo $$ > \"$PIDFILE\"; exec sleep 30' & \
