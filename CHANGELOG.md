@@ -36,6 +36,8 @@ The HTML report keeps its process and wait diagrams at a readable size on phones
 
 The summary line and the timeline count in plain words, such as `killed 2 processes` and `0 survivors`. A script that matches the older `survivor(s)` text needs the new words, or the JSON report, whose fields are unchanged.
 
+The GitHub Action no longer calls exit 64 a leak or exit 65 a timeout when the command may have ended with that code itself. Its message names both and points to the log.
+
 ## 0.2.1 · 2026-12-19
 
 Open the resource timeline to follow a holder and waiter into cleanup. Signal and reap times describe processes. The report cannot tell exactly when a resource was released.

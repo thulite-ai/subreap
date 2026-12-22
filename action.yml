@@ -224,9 +224,9 @@ runs:
             esac
           else
             case "$code" in
-              64) echo "::error title=subreap leak::Command exited 0 but left processes running (exit 64)." ;;
-              65) echo "::error title=subreap timeout::Command exceeded timeout-ms; deadlock autopsy and bounded cleanup ran (exit 65)." ;;
-              2) echo "::error title=subreap setup::subreap failed to set up supervision or write outputs (exit 2)." ;;
+              64) echo "::error title=subreap::The command left processes behind, or exited 64 itself. The log says which." ;;
+              65) echo "::error title=subreap::The command ran longer than timeout-ms, or exited 65 itself. The log says which." ;;
+              2) echo "::error title=subreap::subreap could not set up supervision or write its files, or the command exited 2 itself. The log says which." ;;
               *) echo "::error title=subreap::Supervised command exited with code ${code}." ;;
             esac
           fi
