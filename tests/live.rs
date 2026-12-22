@@ -2144,3 +2144,48 @@ fn fifo_open_with_no_peer_diagnoses_fifo_open_stall() {
     assert!(json.contains("\"kind\":\"fifo_open_stall\""), "{json}");
     assert_eq!(number(&json, "survivors"), 0);
 }
+
+/// A full or closed stderr must not turn the verdict into a crash, nor stop
+/// the report and evidence files from being written.
+#[test]
+fn unwritable_stderr_keeps_the_verdict_and_the_files() {
+    let dir = scratch("unwritable-stderr");
+    let (evidence, report_file) = (dir.join("ev.json"), dir.join("report.json"));
+    for (body, want) in [
+        ("exit 0", 0),
+        ("sleep 5 </dev/null >/dev/null 2>&1 & exit 0", 64),
+    ] {
+        for file in [&evidence, &report_file] {
+            fs::write(file, "stale").expect("seed a stale file");
+        }
+        let full = fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .expect("open /dev/full");
+        let out = command(&[
+            "--kill-orphans",
+            "--evidence",
+            evidence.to_str().unwrap(),
+            "--report",
+            report_file.to_str().unwrap(),
+            "--",
+            "sh",
+            "-c",
+            body,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(full)
+        .status()
+        .expect("run subreap");
+        assert_eq!(out.code(), Some(want), "{body}");
+        for file in [&evidence, &report_file] {
+            let text = fs::read_to_string(file).expect("read output file");
+            assert!(
+                text.starts_with('{'),
+                "{} not rewritten: {text}",
+                file.display()
+            );
+        }
+    }
+}

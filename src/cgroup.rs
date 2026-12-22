@@ -48,7 +48,7 @@ impl Drop for CgroupHandle {
         if !self.cleanup_attempted
             && let Some(path) = self.cleanup()
         {
-            eprintln!("subreap: leftover_cgroup_path={}", escape_human(&path));
+            say!("subreap: leftover_cgroup_path={}", escape_human(&path));
         }
     }
 }

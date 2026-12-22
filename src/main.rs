@@ -14,6 +14,32 @@
     )
 )]
 
+/// `eprintln!` that ignores a write error. A full or closed stderr must not
+/// crash the run after the command finished: the verdict, the report and the
+/// evidence files still matter.
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
+/// `eprint!` that ignores a write error, like [`say!`].
+macro_rules! say_text {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = write!(std::io::stderr(), $($arg)*);
+    }};
+}
+
+/// `println!` that ignores a write error, so `subreap --help | head` exits 0.
+macro_rules! say_out {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -56,17 +82,17 @@ fn main() -> ExitCode {
 
     match cli::parse(std::env::args_os().skip(1)) {
         Ok(Parsed::Help) => {
-            println!("{}", cli::HELP);
+            say_out!("{}", cli::HELP);
             ExitCode::SUCCESS
         }
         Ok(Parsed::Version) => {
-            println!("subreap {}", env!("CARGO_PKG_VERSION"));
+            say_out!("subreap {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         Ok(Parsed::Run(opts)) => run(&opts),
         Ok(Parsed::Demo(opts)) => run_demo(&opts),
         Err(message) => {
-            eprintln!("subreap: {message}\nTry `subreap --help`.");
+            say!("subreap: {message}\nTry `subreap --help`.");
             ExitCode::from(report::EXIT_SETUP)
         }
     }
@@ -97,15 +123,15 @@ fn emit_outputs(
                 color: report::stderr_wants_color(),
             };
             if !(opts.quiet && clean) {
-                eprint!("{}", report.human(render));
+                say_text!("{}", report.human(render));
             }
             if opts.json {
-                eprintln!("{}", report.json(opts.show_args, opts.show_resources));
+                say!("{}", report.json(opts.show_args, opts.show_resources));
             }
             let mut status = report.exit_code();
             let mut save = |path: &std::path::Path, role, name, body: String| {
                 if let Err(e) = std::fs::write(path, &body) {
-                    eprintln!(
+                    say!(
                         "subreap: cannot write {role} {} ({e})",
                         report::escape_human(&path.to_string_lossy())
                     );
@@ -125,7 +151,7 @@ fn emit_outputs(
             status
         }
         Err(message) => {
-            eprintln!("subreap: {message}");
+            say!("subreap: {message}");
             report::EXIT_SETUP
         }
     };
@@ -142,7 +168,7 @@ fn run(opts: &Options) -> ExitCode {
     if let Some(path) = &opts.evidence_path {
         let body = evidence::receipt(opts, result.as_ref().ok(), code, artifacts);
         if let Err(e) = std::fs::write(path, body) {
-            eprintln!(
+            say!(
                 "subreap: cannot write evidence {} ({e})",
                 report::escape_human(&path.to_string_lossy())
             );
@@ -165,7 +191,7 @@ fn run_demo(opts: &Options) -> ExitCode {
     if let Some(path) = &effective_opts.evidence_path {
         let body = evidence::receipt(&effective_opts, result.as_ref().ok(), code, artifacts);
         if let Err(e) = std::fs::write(path, body) {
-            eprintln!(
+            say!(
                 "subreap: cannot write evidence {} ({e})",
                 report::escape_human(&path.to_string_lossy())
             );
@@ -180,7 +206,7 @@ fn run_demo(opts: &Options) -> ExitCode {
         && rep.leaked_live() > 0
     {
         if let Some(path) = &effective_opts.html_path {
-            eprintln!(
+            say!(
                 "subreap: demo wrote interactive report to {}",
                 report::escape_human(&path.to_string_lossy())
             );
@@ -195,7 +221,7 @@ fn run_demo(opts: &Options) -> ExitCode {
     any(target_arch = "x86_64", target_arch = "aarch64")
 )))]
 fn run(_opts: &Options) -> ExitCode {
-    eprintln!(
+    say!(
         "subreap: this build cannot supervise anything: subreap {} supports Linux on x86-64 and 64-bit Arm only \
          (it needs PR_SET_CHILD_SUBREAPER and /proc). Nothing was run.",
         env!("CARGO_PKG_VERSION")
