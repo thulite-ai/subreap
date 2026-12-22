@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 · 2026-12-22
 
 A helper that turns itself into a daemon while subreap reads the process table is no longer missed. `/proc` is read one process at a time, so the new process could be absent from the list while its starter had already ended. With `--grace-ms` that could pass a run and leave the daemon running, and `--kill-orphans` could leave it running too. Subreap now reads the table again whenever one of its own children ended during the read and nobody else is seen.
 

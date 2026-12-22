@@ -2,13 +2,13 @@
 
 A test exits successfully. A worker still holds a port and a file lock. Subreap catches the leftover process even after it closes all three standard streams.
 
-[Download v0.2.1](https://github.com/thulite-ai/subreap/releases/tag/v0.2.1) · [crates.io](https://crates.io/crates/subreap) · Linux x86-64 and arm64
+[Download v0.3.0](https://github.com/thulite-ai/subreap/releases/tag/v0.3.0) · [crates.io](https://crates.io/crates/subreap) · Linux x86-64 and arm64
 
-**New in 0.2.1** · [Follow a held resource](#follow-a-held-resource)
+**New in 0.3.0** · [A helper that turns into a daemon is no longer missed](CHANGELOG.md)
 
 ## First run
 
-Run this in the [v0.2.1 source tree](https://github.com/thulite-ai/subreap/tree/v0.2.1) with Rust installed.
+Run this in the [v0.3.0 source tree](https://github.com/thulite-ai/subreap/tree/v0.3.0) with Rust installed.
 
 ```sh
 cargo run --release --locked --offline -- demo --html leak.html
@@ -129,7 +129,7 @@ One small binary, **zero external crates**, Rust, Linux only (`x86_64` and
 
 ## Follow a held resource
 
-In the 0.2.1 source tree, run `cargo run --locked --offline -- --timeout-ms 800 --kill-orphans --html lock.html -- sh examples/flock_contention.sh` on Linux. The example intentionally times out with exit 65.
+In the 0.3.0 source tree, run `cargo run --locked --offline -- --timeout-ms 800 --kill-orphans --html lock.html -- sh examples/flock_contention.sh` on Linux. The example intentionally times out with exit 65.
 
 Expand a file lock in **Resource timeline**. Follow the links to the holder and waiting process, then compare their signal and reap observations. Pipes, FIFOs and leaked listeners have the same view. A peer can be unresolved. Events are grouped by observed PID after the snapshot. The final count covers the whole run. The supervisor cannot determine the exact instant a resource was released.
 
@@ -194,7 +194,7 @@ from `$GITHUB_ACTION_PATH`. It also emits `::error` workflow annotations on
 leaks, timeouts, or failures:
 
 ```yaml
-- uses: thulite-ai/subreap@v0.2.1
+- uses: thulite-ai/subreap@v0.3.0
   with:
     command: cargo nextest run
     kill-orphans: 'true'
