@@ -398,6 +398,65 @@ fn an_orphan_that_ignores_sigterm_gets_sigkill_after_the_wait() {
     assert!(gone(pid_from(&pidfile)));
 }
 
+/// The main thread ends at once. Another thread then writes the pid file and
+/// keeps the process running.
+const MAIN_THREAD_ENDS: &str = r#"
+import ctypes, os, threading, time
+
+def stay():
+    while " Z " not in open("/proc/self/stat").read():
+        time.sleep(0.001)
+    with open(os.environ["PIDFILE"] + ".new", "w") as f:
+        f.write(str(os.getpid()))
+    os.rename(os.environ["PIDFILE"] + ".new", os.environ["PIDFILE"])
+    time.sleep(30)
+
+threading.Thread(target=stay).start()
+ctypes.CDLL(None).syscall({"x86_64": 60, "aarch64": 93}[os.uname().machine], 0)
+"#;
+
+#[test]
+fn a_process_whose_main_thread_ended_is_live_and_is_cleaned_up() {
+    let dir = scratch("main-thread-ended");
+    let program = dir.join("ends.py");
+    fs::write(&program, MAIN_THREAD_ENDS).expect("write the program");
+    let pidfile = dir.join("pid");
+    let _guard = KillOnDrop(pidfile.clone());
+    let started = "python3 \"$PROGRAM\" & while [ ! -e \"$PIDFILE\" ]; do sleep 0.01; done";
+    let envs = [
+        ("PROGRAM", program.as_path()),
+        ("PIDFILE", pidfile.as_path()),
+        ("NEXTEST_TEST_NAME", Path::new("net::keeps_a_thread")),
+    ];
+
+    let (out, _) = run(
+        &["--json", "--kill-orphans", "--", "sh", "-c", started],
+        &envs,
+    );
+    let json = report(&out);
+    assert_eq!(out.status.code(), Some(64), "{json}");
+    assert_eq!(field(&json, "leaked_live"), "1", "{json}");
+    assert_eq!(field(&json, "leaked_zombies"), "0", "{json}");
+    assert_eq!(field(&json, "survivors"), "0", "{json}");
+    assert_eq!(field(&json, "inspection_complete"), "true", "{json}");
+    assert!(
+        json.contains("\"attributed_test\":\"net::keeps_a_thread\""),
+        "{json}"
+    );
+    assert!(gone(pid_from(&pidfile)), "still running: {json}");
+
+    fs::remove_file(&pidfile).expect("remove the pid file");
+    let waits = format!("{started}; sleep 30");
+    let (out, _) = run(
+        &["--json", "--timeout-ms", "1500", "--", "sh", "-c", &waits],
+        &envs,
+    );
+    let json = report(&out);
+    assert_eq!(out.status.code(), Some(65), "{json}");
+    assert_eq!(field(&json, "survivors"), "0", "{json}");
+    assert!(gone(pid_from(&pidfile)), "still running: {json}");
+}
+
 #[test]
 fn adopted_zombies_are_collected_while_the_command_still_runs() {
     // Five helpers double-fork and exit at once; the command then stays alive

@@ -471,28 +471,24 @@ fn leak_of(
     inherited: Option<&InheritedFds>,
 ) -> Leak {
     let is_live = !p.is_zombie();
+    let task = p.task_to_read();
     let mut metadata_complete = true;
     let mut comm = p.comm.clone();
     // Arguments stay out of the process unless the report will show them.
     // A zombie has no command line to read; its pid may be reused soon.
     let mut cmdline = if show_args && is_live {
-        procfs::cmdline(p.pid, &mut metadata_complete)
+        procfs::cmdline(task, &mut metadata_complete)
     } else {
         String::new()
     };
     // Allowlisted env keys only; zombies have no readable /proc/<pid>/environ.
     let attributed_test = if is_live {
-        procfs::read_attributed_test(p.pid, &mut metadata_complete)
+        procfs::read_attributed_test(task, &mut metadata_complete)
     } else {
         None
     };
     let resources = if is_live && inspect_resources {
-        Some(procfs::inspect_resources(
-            p.pid,
-            p.starttime,
-            show_resources,
-            inherited,
-        ))
+        Some(procfs::inspect_resources(p, show_resources, inherited))
     } else {
         None
     };
@@ -504,10 +500,11 @@ fn leak_of(
         && !now.is_zombie()
         && now.comm != comm
     {
+        let task = now.task_to_read();
         comm = now.comm;
         if show_args {
             let mut refreshed = true;
-            let updated = procfs::cmdline(p.pid, &mut refreshed);
+            let updated = procfs::cmdline(task, &mut refreshed);
             if !updated.is_empty() {
                 cmdline = updated;
                 metadata_complete &= refreshed;
@@ -539,10 +536,11 @@ fn refresh_live_comms(leaks: &mut [Leak], show_args: bool) {
             && !now.is_zombie()
             && now.comm != l.comm
         {
+            let task = now.task_to_read();
             l.comm = now.comm;
             if show_args {
                 let mut complete = true;
-                let updated = procfs::cmdline(l.pid, &mut complete);
+                let updated = procfs::cmdline(task, &mut complete);
                 if !updated.is_empty() {
                     l.cmdline = updated;
                     l.metadata_complete &= complete;

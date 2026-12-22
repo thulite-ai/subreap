@@ -32,8 +32,10 @@ const MAX_FDS_PER_PROC: usize = 4096;
 /// far shorter; the bound only stops a pathological table from looping).
 const ANCESTRY_MAX: usize = 4096;
 /// Whitespace-separated fields of `/proc/<pid>/stat` between `ppid` (field 4)
-/// and `starttime` (field 22), exclusive.
-const FIELDS_BETWEEN_PPID_AND_START: usize = 17;
+/// and `num_threads` (field 20), exclusive.
+const FIELDS_BETWEEN_PPID_AND_THREADS: usize = 15;
+/// The one field between `num_threads` and `starttime` (field 22).
+const FIELDS_BETWEEN_THREADS_AND_START: usize = 1;
 
 /// Explicit allowlist of environment keys consulted for advisory test
 /// attribution, in priority order. No other environment variable is ever
@@ -51,8 +53,10 @@ pub(crate) const ATTRIBUTION_ENV_KEYS: [&str; 5] = [
 pub(crate) struct Proc {
     pub(crate) pid: u32,
     pub(crate) ppid: u32,
-    /// The kernel's one-letter state; `Z` is a zombie.
+    /// The kernel's one-letter state of the main thread.
     pub(crate) state: char,
+    /// Threads the process still has, its main thread included.
+    pub(crate) threads: u32,
     /// The executable name, as the kernel truncates it (15 bytes).
     pub(crate) comm: String,
     /// When the process started, in clock ticks since boot (`starttime`,
@@ -67,8 +71,26 @@ impl Proc {
         (self.pid, self.starttime)
     }
 
+    /// True once the whole process has ended. The kernel also shows `Z` when
+    /// only the main thread has, while other threads run on.
     pub(crate) fn is_zombie(&self) -> bool {
-        self.state == 'Z' || self.state == 'X'
+        self.state == 'X' || (self.state == 'Z' && self.threads <= 1)
+    }
+
+    /// The id to read this process's files under: its pid, or a running
+    /// thread's id once the main thread has ended. The main thread's files
+    /// are gone then, and `/proc/<tid>` holds the same ones.
+    pub(crate) fn task_to_read(&self) -> u32 {
+        if self.state != 'Z' || self.is_zombie() {
+            return self.pid;
+        }
+        fs::read_dir(format!("/proc/{}/task", self.pid))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+            .find(|&tid| read_proc(tid).is_some_and(|t| !matches!(t.state, 'Z' | 'X')))
+            .unwrap_or(self.pid)
     }
 }
 
@@ -90,11 +112,13 @@ pub(crate) fn parse_stat(raw: impl AsRef<[u8]>) -> Option<Proc> {
         .split_whitespace();
     let state = rest.next()?.chars().next()?;
     let parent = rest.next()?.parse().ok()?;
-    let start = rest.nth(FIELDS_BETWEEN_PPID_AND_START)?.parse().ok()?;
+    let threads = rest.nth(FIELDS_BETWEEN_PPID_AND_THREADS)?.parse().ok()?;
+    let start = rest.nth(FIELDS_BETWEEN_THREADS_AND_START)?.parse().ok()?;
     Some(Proc {
         pid: id,
         ppid: parent,
         state,
+        threads,
         comm,
         starttime: start,
     })
@@ -387,11 +411,11 @@ impl InheritedFds {
 /// descriptors `>= 3` already open in the supervisor at startup are subtracted
 /// from leak counts and tallied in `inherited_fds`.
 pub(crate) fn inspect_resources(
-    pid: u32,
-    starttime: u64,
+    p: &Proc,
     include_details: bool,
     inherited: Option<&InheritedFds>,
 ) -> ResourceForensics {
+    let task = p.task_to_read();
     let mut out = ResourceForensics {
         inspection_complete: true,
         ..ResourceForensics::default()
@@ -399,7 +423,7 @@ pub(crate) fn inspect_resources(
     let mut details = include_details.then(ResourceDetails::default);
 
     if let Some(raw_status) = inspected(
-        format!("/proc/{pid}/status"),
+        format!("/proc/{task}/status"),
         SMALL_PROC_MAX,
         &mut out.inspection_complete,
     ) {
@@ -413,7 +437,7 @@ pub(crate) fn inspect_resources(
     let mut fd_dir_ok = false;
     let mut scanned = 0usize;
 
-    if let Ok(entries) = fs::read_dir(format!("/proc/{pid}/fd")) {
+    if let Ok(entries) = fs::read_dir(format!("/proc/{task}/fd")) {
         fd_dir_ok = true;
         for entry in entries {
             if scanned >= MAX_FDS_PER_PROC {
@@ -463,14 +487,14 @@ pub(crate) fn inspect_resources(
     out.stdio_dev_null = fd_dir_ok && !has_open_stdio && has_dev_null_stdio;
 
     if !socket_inodes.is_empty() {
-        out.listening_ports = listening_ports(pid, &socket_inodes, &mut out.inspection_complete);
+        out.listening_ports = listening_ports(task, &socket_inodes, &mut out.inspection_complete);
     }
 
     if let Some(raw_locks) = inspected("/proc/locks", TABLE_PROC_MAX, &mut out.inspection_complete)
     {
         let locks_text = String::from_utf8_lossy(&raw_locks);
         let (total, flocks, lock_details) =
-            parse_proc_locks(&locks_text, pid, &file_dev_inos, include_details);
+            parse_proc_locks(&locks_text, p.pid, &file_dev_inos, include_details);
         out.open_locks = total;
         out.flock_locks = flocks;
         if let Some(d) = details.as_mut() {
@@ -492,7 +516,7 @@ pub(crate) fn inspect_resources(
     out.details = details;
 
     // Verify the pid still belongs to the exact same process.
-    if read_proc(pid).is_none_or(|now| now.starttime != starttime) {
+    if read_proc(p.pid).is_none_or(|now| now.starttime != p.starttime) {
         return ResourceForensics {
             inspection_complete: false,
             ..ResourceForensics::default()
@@ -1089,13 +1113,14 @@ fn read_pipe_fds(pid: u32) -> BTreeMap<u32, (u64, PipeEnd)> {
 /// excluded from `pipe_read_inodes` and `pipe_write_inodes` so inherited
 /// parent pipes never pollute deadlock peer edges.
 pub(crate) fn snapshot_blocked_proc(p: &Proc, inherited: &InheritedFds) -> BlockedProc {
-    let syscall = read_bounded(format!("/proc/{}/syscall", p.pid), SMALL_PROC_MAX)
+    let task = p.task_to_read();
+    let syscall = read_bounded(format!("/proc/{task}/syscall"), SMALL_PROC_MAX)
         .and_then(|raw| parse_syscall(&String::from_utf8_lossy(&raw)));
-    let wchan = read_bounded(format!("/proc/{}/wchan", p.pid), SMALL_PROC_MAX)
+    let wchan = read_bounded(format!("/proc/{task}/wchan"), SMALL_PROC_MAX)
         .map_or_else(String::new, |raw| {
             String::from_utf8_lossy(&raw).trim().to_owned()
         });
-    let all_pipe_fds = read_pipe_fds(p.pid);
+    let all_pipe_fds = read_pipe_fds(task);
     let own_pipe_fds: BTreeMap<u32, (u64, PipeEnd)> = all_pipe_fds
         .iter()
         .filter(|(_, (ino, _))| !inherited.pipe_inodes.contains(ino))
@@ -1145,7 +1170,11 @@ pub(crate) fn snapshot_blocked_proc(p: &Proc, inherited: &InheritedFds) -> Block
         pid: p.pid,
         ppid: p.ppid,
         comm: p.comm.clone(),
-        state: p.state,
+        state: if task == p.pid {
+            p.state
+        } else {
+            read_proc(task).map_or(p.state, |thread| thread.state)
+        },
         syscall: syscall.as_ref().map(|s| s.name.clone()),
         syscall_fd,
         wait_target_pid: syscall.as_ref().and_then(|s| s.wait_target_pid),
@@ -1803,11 +1832,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_process_with_running_threads_is_no_zombie_after_its_main_thread_ends() {
+        let line = stat_line(9, "sh", 'Z', 1, "4");
+        let several = line.replacen(" 20 0 1 0 4 ", " 20 0 3 0 4 ", 1);
+        assert_ne!(line, several);
+        let running = parse_stat(several).unwrap();
+        assert_eq!((running.state, running.threads), ('Z', 3));
+        assert!(!running.is_zombie());
+        let dead = parse_stat(line.replacen(" 20 0 1 0 4 ", " 20 0 0 0 4 ", 1)).unwrap();
+        assert!(dead.is_zombie());
+        assert_eq!(dead.task_to_read(), 9);
+    }
+
     fn p(id: u32, parent: u32) -> Proc {
         Proc {
             pid: id,
             ppid: parent,
             state: 'S',
+            threads: 1,
             comm: String::new(),
             starttime: u64::from(id),
         }
