@@ -1733,6 +1733,55 @@ for s in obj['subjects']:
     );
 }
 
+/// A receipt from an earlier run must not stand in for a run that never started.
+#[test]
+fn a_refused_command_line_retires_an_older_receipt() {
+    let dir = scratch("retire");
+    let (ev, other) = (dir.join("receipt.json"), dir.join("other.json"));
+    let (path, other_path) = (ev.to_str().unwrap(), other.to_str().unwrap());
+    let inline = format!("--evidence={path}");
+    for refused in [
+        &["--no-such-flag", "--evidence", path, "--", "true"][..],
+        &["--grace-ms", "soon", &inline, "--", "true"],
+        &[&inline],
+        &[&inline, "true"],
+        &["demo", &inline, "--", "true"],
+    ] {
+        assert!(run(&[&inline, "--", "true"], &[]).0.status.success());
+        assert!(
+            fs::read_to_string(&ev)
+                .unwrap()
+                .contains(r#""outcome":"pass""#)
+        );
+        assert_eq!(run(refused, &[]).0.status.code(), Some(2), "{refused:?}");
+        let receipt = fs::read_to_string(&ev).unwrap();
+        assert_valid_json(&receipt);
+        assert!(receipt.contains(r#""outcome":"unknown","complete":false,"exit_code":2,"#));
+        assert!(receipt.contains(r#""details":{"setup_failed":true}"#));
+    }
+
+    // These words can also belong to the command, or name a file of the user.
+    let theirs = r#"{"schema":"thulite-evidence-v1","tool":"toolmark","outcome":"pass"}"#;
+    for text in ["keep", theirs] {
+        fs::write(&other, text).unwrap();
+        for refused in [
+            &["toolmark", "--evidence", other_path][..],
+            &["--no-such-flag", "--evidence", other_path, "--", "true"],
+        ] {
+            assert_eq!(run(refused, &[]).0.status.code(), Some(2));
+            assert_eq!(fs::read_to_string(&other).unwrap(), text);
+        }
+    }
+    let after = ["--no-such-flag", "--", "true", "--evidence", path];
+    assert!(run(&[&inline, "--", "true"], &[]).0.status.success());
+    assert_eq!(run(&after, &[]).0.status.code(), Some(2));
+    assert!(
+        fs::read_to_string(&ev)
+            .unwrap()
+            .contains(r#""outcome":"pass""#)
+    );
+}
+
 const HTML_ORPHAN: &str = r"
 import os, socket, time
 pid = os.fork()

@@ -16,6 +16,8 @@ A full or closed stderr no longer crashes subreap with exit 101 after the comman
 
 Help or version text that cannot be written to standard output is an error with exit code 2. It used to end with exit code 0.
 
+A command line that is refused, for example for a misspelled option, turns an older receipt at its `--evidence` path into `unknown`. It used to stay there and say `pass`.
+
 The HTML report keeps its process and wait diagrams at a readable size on phones, where they scroll sideways. Each process shows its outcome beside its name, and the wait diagram fits a window 1,000 pixels wide. Signs such as `->` and `!=` appear as typed. The header and panels are solid, so nothing behind them is blurred.
 
 The summary line and the timeline count in plain words, such as `killed 2 processes` and `0 survivors`. A script that matches the older `survivor(s)` text needs the new words, or the JSON report, whose fields are unchanged.

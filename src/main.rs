@@ -61,6 +61,8 @@ mod supervise;
 mod sys;
 
 use cli::{Options, Parsed};
+use std::ffi::OsString;
+use std::path::Path;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
@@ -72,16 +74,53 @@ fn main() -> ExitCode {
         return code;
     }
 
-    match cli::parse(std::env::args_os().skip(1)) {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    match cli::parse(args.iter().cloned()) {
         Ok(Parsed::Help) => print_out(cli::HELP),
         Ok(Parsed::Version) => print_out(concat!("subreap ", env!("CARGO_PKG_VERSION"))),
         Ok(Parsed::Run(opts)) => run(&opts),
         Ok(Parsed::Demo(opts)) => run_demo(&opts),
         Err(message) => {
             say!("subreap: {message}\nTry `subreap --help`.");
+            retire_receipts(&args);
             ExitCode::from(report::EXIT_SETUP)
         }
     }
+}
+
+/// A command line that is refused runs nothing, so a receipt from an earlier run must not stand
+/// in for this one. Any other file is left alone: these words may name anything, such as the
+/// receipt of the command itself when `--` is missing.
+fn retire_receipts(args: &[OsString]) {
+    let mut words = args.iter().take_while(|word| *word != "--");
+    while let Some(word) = words.next() {
+        let flag = word
+            .to_str()
+            .and_then(|word| word.strip_prefix("--evidence"));
+        let path = match flag {
+            Some("") => words.next().map(Path::new),
+            Some(rest) => rest.strip_prefix('=').map(Path::new),
+            None => None,
+        };
+        if let Some(path) = path
+            && path.is_file()
+            && std::fs::read_to_string(path).is_ok_and(|old| old.starts_with(evidence::HEAD))
+        {
+            write_evidence(path, &evidence::refused());
+        }
+    }
+}
+
+/// Writes a receipt. Returns whether that worked.
+fn write_evidence(path: &Path, body: &str) -> bool {
+    let written = std::fs::write(path, body);
+    if let Err(e) = &written {
+        say!(
+            "subreap: cannot write evidence {} ({e})",
+            report::escape_human(&path.to_string_lossy())
+        );
+    }
+    written.is_ok()
 }
 
 /// Writes one text to stdout. A reader that left early, such as `head`, is not an error.
@@ -128,7 +167,7 @@ fn emit_outputs(
                 say!("{}", report.json(opts.show_args, opts.show_resources));
             }
             let mut status = report.exit_code();
-            let mut save = |path: &std::path::Path, role, name, body: String| {
+            let mut save = |path: &Path, role, name, body: String| {
                 if let Err(e) = std::fs::write(path, &body) {
                     say!(
                         "subreap: cannot write {role} {} ({e})",
@@ -166,11 +205,7 @@ fn run(opts: &Options) -> ExitCode {
     let (mut code, artifacts) = emit_outputs(opts, &result);
     if let Some(path) = &opts.evidence_path {
         let body = evidence::receipt(opts, result.as_ref().ok(), code, artifacts);
-        if let Err(e) = std::fs::write(path, body) {
-            say!(
-                "subreap: cannot write evidence {} ({e})",
-                report::escape_human(&path.to_string_lossy())
-            );
+        if !write_evidence(path, &body) {
             code = report::EXIT_SETUP;
         }
     }
@@ -189,11 +224,7 @@ fn run_demo(opts: &Options) -> ExitCode {
     let (mut code, artifacts) = emit_outputs(&effective_opts, &result);
     if let Some(path) = &effective_opts.evidence_path {
         let body = evidence::receipt(&effective_opts, result.as_ref().ok(), code, artifacts);
-        if let Err(e) = std::fs::write(path, body) {
-            say!(
-                "subreap: cannot write evidence {} ({e})",
-                report::escape_human(&path.to_string_lossy())
-            );
+        if !write_evidence(path, &body) {
             code = report::EXIT_SETUP;
         }
     }

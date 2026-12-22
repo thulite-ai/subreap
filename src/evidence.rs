@@ -111,6 +111,27 @@ fn limits(report: Option<&Report>) -> Vec<String> {
     limits
 }
 
+/// How every receipt of this tool begins.
+pub(crate) const HEAD: &str = r#"{"schema":"thulite-evidence-v1","tool":"subreap","#;
+
+/// A receipt up to the value of `subjects`.
+fn head(outcome: &str, complete: bool, code: u8) -> String {
+    format!(
+        r#"{HEAD}"tool_version":"{}","command":"run","outcome":"{outcome}","complete":{complete},"exit_code":{code},"subjects":"#,
+        env!("CARGO_PKG_VERSION"),
+    )
+}
+
+/// The receipt of a command line that was refused. Nothing was run.
+pub(crate) fn refused() -> String {
+    let mut out = head("unknown", false, EXIT_SETUP);
+    out.push_str(r#"[],"claims":[],"non_claims":"#);
+    json::push_string_array(&mut out, &limits(None));
+    out.push_str(r#","details":{"setup_failed":true}}"#);
+    out.push('\n');
+    out
+}
+
 /// The exit status here includes failures writing requested companion files.
 pub(crate) fn receipt(
     opts: &Options,
@@ -129,10 +150,7 @@ pub(crate) fn receipt(
         "unknown"
     };
     let policy = policy(opts);
-    let mut out =
-        String::from(r#"{"schema":"thulite-evidence-v1","tool":"subreap","tool_version":"#);
-    json::push_string(&mut out, env!("CARGO_PKG_VERSION"));
-    write!(out, r#","command":"run","outcome":"{outcome}","complete":{complete},"exit_code":{code},"subjects":"#).ok();
+    let mut out = head(outcome, complete, code);
     push_subjects(&mut out, opts, &policy, artifacts);
     out.push_str(r#","claims":"#);
     json::push_string_array(&mut out, &claims(report));
