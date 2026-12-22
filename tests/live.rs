@@ -637,6 +637,24 @@ fn sigterm_to_subreap_reaches_the_command() {
     assert!(gone(sleeper));
 }
 
+#[test]
+fn a_signal_the_caller_ignores_stays_ignored_in_the_command() {
+    // What a shell does for a job in the background, so that Ctrl-C spares it.
+    let ask = "kill -INT $$; kill -TERM $$; echo survived";
+    for (trap, expected) in [("trap '' INT TERM", Some(0)), (":", Some(130))] {
+        let out = Command::new("sh")
+            .args([
+                "-c",
+                &format!("{trap}; exec \"$0\" --quiet -- sh -c '{ask}'"),
+            ])
+            .arg(env!("CARGO_BIN_EXE_subreap"))
+            .output()
+            .expect("run sh");
+        assert_eq!(out.status.code(), expected, "{trap}: {}", stderr_text(&out));
+        assert_eq!(out.stdout.is_empty(), expected != Some(0), "{trap}");
+    }
+}
+
 // ---- streams and pipes ----
 
 #[test]

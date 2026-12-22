@@ -42,6 +42,8 @@ const SYS_PIDFD_OPEN: c_long = 434;
 const SA_NOCLDSTOP: c_int = 1;
 /// `sigaction` flag: restart a system call the handler interrupted.
 const SA_RESTART: c_int = 0x1000_0000;
+/// `sigaction` handler value: the signal is ignored.
+const SIG_IGN: usize = 1;
 
 /// The C library's `struct sigaction` on Linux. On x86-64 (glibc and musl) it
 /// is 152 bytes: the handler, a 1024-bit signal mask, the flags, a padding
@@ -354,11 +356,36 @@ fn install(sig: c_int, handler: extern "C" fn(c_int), flags: c_int) -> io::Resul
 /// Routes SIGINT and SIGTERM to `take_pending_signals` instead of killing
 /// this process, so the caller can pass them on to the command. A call
 /// interrupted by one of them is restarted (`SA_RESTART`).
+///
+/// One that is ignored already stays ignored, here and in the command. A shell
+/// asks for that when it starts a job in the background, and `nohup` and
+/// `trap '' INT` do too; a handler set here would be undone by `exec`, and the
+/// command would then end where it was told not to.
 pub(crate) fn forward_signals() -> io::Result<()> {
     for sig in [SIGINT, SIGTERM] {
-        install(sig, on_signal, SA_RESTART)?;
+        if !is_ignored(sig)? {
+            install(sig, on_signal, SA_RESTART)?;
+        }
     }
     Ok(())
+}
+
+/// Whether `sig` is ignored by this process.
+fn is_ignored(sig: c_int) -> io::Result<bool> {
+    let mut now = SigAction {
+        handler: 0,
+        mask: [0; 16],
+        flags: 0,
+        restorer: 0,
+    };
+    // SAFETY: a null new action only reads the current one into `now`, a live,
+    // writable `SigAction` of the C library's layout.
+    let rc = unsafe { sigaction(sig, std::ptr::null(), &raw mut now) };
+    if rc == 0 {
+        Ok(now.handler == SIG_IGN)
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// Makes a child's exit visible to `child_event_pending`, so the caller can

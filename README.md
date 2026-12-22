@@ -213,7 +213,8 @@ subreap demo [--html <FILE>]
 
 The command runs with your stdin, stdout and stderr as they are: output is
 streamed straight through and nothing is buffered or reordered. `subreap`
-forwards SIGINT and SIGTERM to the command and waits for exactly its pid.
+forwards SIGINT and SIGTERM to the command, unless they were ignored when it
+started, and waits for exactly its pid.
 On an interactive TTY (unless `NO_COLOR` is set), status labels receive subtle
 ANSI color; piped stderr stays plain text. When leaks survive without
 `--kill-orphans`, `subreap` prints an actionable hint
