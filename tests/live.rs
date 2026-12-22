@@ -1458,9 +1458,12 @@ fn a_file_system_that_hangs_does_not_hang_the_audit() {
 }
 
 /// The first process keeps a lock that a `flock` command took for it. The second
-/// has the same file open and no lock.
-const LOCK_LEFT_BEHIND: &str = "exec 9>\"$LOCKFILE\"; flock 9; sleep 30 & exec 9>&-; \
-                                exec 8<\"$LOCKFILE\"; tail -f /dev/null &";
+/// has the same file open and no lock. The command ends once neither of them is
+/// still the shell that started it.
+const LOCK_LEFT_BEHIND: &str = "exec 9>\"$LOCKFILE\"; flock 9; sleep 30 & first=$!; exec 9>&-; \
+                                exec 8<\"$LOCKFILE\"; tail -f /dev/null & \
+                                for pid in $first $!; do \
+                                while [ \"$(cat /proc/$pid/comm)\" = sh ]; do :; done; done";
 
 #[test]
 fn a_lock_left_behind_is_found_with_the_process_that_holds_it() {
