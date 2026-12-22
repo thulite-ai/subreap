@@ -97,8 +97,14 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
+        # GitHub can leave GITHUB_ACTION_REF empty here, or give that of an action around this one.
+        # The folder of this action ends in OWNER/REPO/REF.
         repo="${GITHUB_ACTION_REPOSITORY:-thulite-ai/subreap}"
         ref="${GITHUB_ACTION_REF:-}"
+        if [[ "${GITHUB_ACTION_PATH:-}" =~ /_actions/([^/]+/[^/]+)/(.+)$ ]]; then
+          repo="${BASH_REMATCH[1]}"
+          ref="${BASH_REMATCH[2]%/}"
+        fi
         target=""
         case "$(uname -m)" in
           x86_64) target="x86_64-unknown-linux-gnu" ;;
