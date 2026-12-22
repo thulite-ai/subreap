@@ -1501,12 +1501,13 @@ fn a_file_system_that_hangs_does_not_hang_the_audit() {
 }
 
 /// The first process keeps a lock that a `flock` command took for it. The second
-/// has the same file open and no lock. The command ends once neither of them is
-/// still the shell that started it.
+/// has the same file open and no lock. The command ends once both are asleep and
+/// neither is still the shell that started it or has a library open.
 const LOCK_LEFT_BEHIND: &str = "exec 9>\"$LOCKFILE\"; flock 9; sleep 30 & first=$!; exec 9>&-; \
                                 exec 8<\"$LOCKFILE\"; tail -f /dev/null & \
                                 for pid in $first $!; do \
-                                while [ \"$(cat /proc/$pid/comm)\" = sh ]; do :; done; done";
+                                while [ \"$(cat /proc/$pid/comm)\" = sh ] || \
+                                ! grep -q '^State:.S' /proc/$pid/status; do :; done; done";
 
 #[test]
 fn a_lock_left_behind_is_found_with_the_process_that_holds_it() {
@@ -2391,7 +2392,10 @@ os.set_inheritable(f.fileno(), True)
 cmd = [bin_path, "--json", "--kill-orphans"]
 if extra_flag:
     cmd.append(extra_flag)
-cmd += ["--", "sh", "-c", "setsid sleep 10 </dev/null >/dev/null 2>&1 &"]
+# The command ends once the program it leaves behind is asleep. Before that, the shell
+# and the loader have files of their own open.
+cmd += ["--", "sh", "-c", 'setsid sleep 10 </dev/null >/dev/null 2>&1 & '
+        'until [ "$(cat /proc/$!/comm)" = sleep ] && grep -q "^State:.S" /proc/$!/status; do :; done']
 res = subprocess.run(cmd, pass_fds=(sock.fileno(), f.fileno()), capture_output=True, text=True)
 sys.stderr.write(res.stderr)
 sys.exit(res.returncode)
