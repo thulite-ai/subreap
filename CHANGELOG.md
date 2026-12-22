@@ -16,6 +16,8 @@ A full or closed stderr no longer crashes subreap with exit 101 after the comman
 
 Help or version text that cannot be written to standard output is an error with exit code 2. It used to end with exit code 0.
 
+`--report`, `--html` and `--evidence` never replace a file that the command names, or each other. `subreap --report job.sh -- sh job.sh` used to write its report over the script. Such a line is refused with exit 2 before the command starts, as is an output option without its path.
+
 A command line that is refused, for example for a misspelled option, turns an older receipt at its `--evidence` path into `unknown`. It used to stay there and say `pass`.
 
 Errors before the start of the command, such as a misspelled option or a program that does not exist, print the name with escapes for control characters and characters that reorder text, as reports do.

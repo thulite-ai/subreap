@@ -75,7 +75,13 @@ fn main() -> ExitCode {
     }
 
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    match cli::parse(args.iter().cloned()) {
+    let parsed = cli::parse(args.iter().cloned()).and_then(|parsed| {
+        if let Parsed::Run(opts) | Parsed::Demo(opts) = &parsed {
+            opts.check_outputs()?;
+        }
+        Ok(parsed)
+    });
+    match parsed {
         Ok(Parsed::Help) => print_out(cli::HELP),
         Ok(Parsed::Version) => print_out(concat!("subreap ", env!("CARGO_PKG_VERSION"))),
         Ok(Parsed::Run(opts)) => run(&opts),

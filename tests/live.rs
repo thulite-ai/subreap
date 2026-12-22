@@ -1782,6 +1782,56 @@ fn a_refused_command_line_retires_an_older_receipt() {
     );
 }
 
+/// Writing a report must not cost the user the script that ran, or another report.
+#[test]
+fn an_output_never_replaces_a_file_of_the_command_or_another_output() {
+    let dir = scratch("overwrite");
+    let script = "echo ran > ran\n";
+    fs::write(dir.join("job.sh"), script).unwrap();
+    // A second name of the same file.
+    fs::hard_link(dir.join("job.sh"), dir.join("also.sh")).unwrap();
+    let run = |line: &str| {
+        command(&line.split(' ').collect::<Vec<_>>())
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let same = "names the same file as";
+    for (line, why) in [
+        (
+            "--report job.sh -- sh job.sh",
+            "is a file the command names",
+        ),
+        (
+            "--html also.sh -- sh ./job.sh",
+            "is a file the command names",
+        ),
+        (
+            "--evidence ../live-overwrite/job.sh -- sh job.sh",
+            "is a file the command names",
+        ),
+        (
+            "--report new -- cp job.sh new",
+            "is a file the command names",
+        ),
+        ("--report new --html new -- sh job.sh", same),
+        ("--html new --evidence ./new -- sh job.sh", same),
+        ("demo --report leak.html", same),
+        ("--report --json -- sh job.sh", "--report needs a file path"),
+    ] {
+        let out = run(line);
+        assert_eq!(out.status.code(), Some(2), "{line}: {out:?}");
+        assert!(stderr_text(&out).contains(why), "{line}: {out:?}");
+        assert_eq!(fs::read_to_string(dir.join("job.sh")).unwrap(), script);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "{line}");
+    }
+    // A device is no file that could be lost.
+    let out = run("--report /dev/null --html /dev/null -- sh job.sh /dev/null");
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(dir.join("ran").exists());
+}
+
 #[test]
 fn a_hostile_argument_does_not_reach_the_terminal() {
     let name = "a\nb\r\u{1b}[2K\u{202e}\u{2028}";

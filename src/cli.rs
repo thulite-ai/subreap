@@ -1,7 +1,7 @@
 //! The command line: `subreap [options] -- <cmd> [args...]`.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub(crate) const HELP: &str = "\
 subreap: catch leaked processes, even double-forked closed-stdio orphans, and
@@ -178,6 +178,52 @@ impl Options {
             quiet: false,
             demo_label: None,
             command: Vec::new(),
+        }
+    }
+
+    /// Refuses an output that would destroy a file that the command names, or another output.
+    pub(crate) fn check_outputs(&self) -> Result<(), String> {
+        let mut taken: Vec<(PathBuf, String)> = self
+            .command
+            .iter()
+            .filter_map(|word| file_id(Path::new(word)))
+            .map(|id| (id, String::from("is a file the command names")))
+            .collect();
+        for (name, path) in [
+            ("--report", &self.report_path),
+            ("--html", &self.html_path),
+            ("--evidence", &self.evidence_path),
+        ] {
+            let Some(path) = path else { continue };
+            let Some(id) = file_id(path) else { continue };
+            if let Some((_, why)) = taken.iter().find(|(other, _)| *other == id) {
+                return Err(format!(
+                    "{name} {} {why}; write it somewhere else",
+                    path.display()
+                ));
+            }
+            taken.push((id, format!("names the same file as {name}")));
+        }
+        Ok(())
+    }
+}
+
+/// What tells one file from another: every path to a regular file gives the same answer,
+/// and so does every path to a place where there is no file yet. Devices and pipes have none.
+fn file_id(path: &Path) -> Option<PathBuf> {
+    match std::fs::metadata(path) {
+        #[cfg(unix)]
+        Ok(meta) if meta.is_file() => {
+            use std::os::unix::fs::MetadataExt as _;
+            Some(PathBuf::from(format!("{}:{}", meta.dev(), meta.ino())))
+        }
+        #[cfg(not(unix))]
+        Ok(meta) if meta.is_file() => std::fs::canonicalize(path).ok(),
+        Ok(_) => None,
+        Err(_) => {
+            let folder = path.parent().filter(|p| !p.as_os_str().is_empty());
+            let folder = std::fs::canonicalize(folder.unwrap_or(Path::new("."))).ok()?;
+            Some(folder.join(path.file_name()?))
         }
     }
 }
@@ -407,8 +453,9 @@ fn path_value(
         rest.next()
             .ok_or_else(|| format!("{name} needs a file path"))?
     };
-    if raw.is_empty() {
-        return Err(format!("{name} needs a non-empty file path"));
+    // A word that starts with `-` is the next option; `./-x` names a file called that.
+    if raw.is_empty() || raw.as_encoded_bytes().starts_with(b"-") {
+        return Err(format!("{name} needs a file path"));
     }
     Ok(PathBuf::from(raw))
 }
@@ -490,6 +537,10 @@ mod tests {
         assert!(parse_strs(&["--cgroup"]).is_err());
         assert!(parse_strs(&["--report"]).is_err());
         assert!(parse_strs(&["--report=", "--", "x"]).is_err());
+        for next in ["--", "--json", "-"] {
+            let err = parse_strs(&["--report", next, "--", "x"]).unwrap_err();
+            assert_eq!(err, "--report needs a file path", "{next}");
+        }
         assert!(parse_strs(&["--evidence"]).is_err());
         assert!(parse_strs(&["--evidence=", "--", "x"]).is_err());
     }
