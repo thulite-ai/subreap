@@ -57,22 +57,22 @@ advisory only. It comes from the surviving process's own
 
 ```console
 $ subreap --timeout-ms 1000 --kill-orphans --html deadlock.html -- python3 examples/pipe_deadlock.py
-subreap: TIMEOUT: the command did not finish within the limit (1000 ms); killed 2 processes, reaped 2, 0 survivors still running; 1023 ms
-subreap: DEADLOCK AUTOPSY (pipe_mutual_deadlock): pid 3997508 (python3) blocked in write on pipe:[191622754] (read end held by pid 3997524 (cat)); pid 3997524 (cat) blocked in splice on pipe:[191622755] (read end held by pid 3997508 (python3))
-subreap:   blocked pid 3997508 ppid 3997497 comm python3 state S syscall write(fd=4) wchan anon_pipe_write blocked=pipe:[191622754] holds_read=pipe:[191622755]
-subreap:   blocked pid 3997524 ppid 3997508 comm cat state S syscall splice(fd=1) wchan pipe_wait_writable blocked=pipe:[191622755] holds_read=pipe:[191622754]
+subreap: TIMEOUT: the command did not finish within the limit (1000 ms); killed 2 processes, reaped 2, 0 survivors still running; 1035 ms
+subreap: DEADLOCK AUTOPSY (pipe_mutual_deadlock): pid 2620431 (python3) blocked in write on pipe:[449754378] (read end held by pid 2620570 (cat)); pid 2620570 (cat) blocked in splice on pipe:[449754379] (read end held by pid 2620431 (python3))
+subreap:   blocked pid 2620431 ppid 2620353 comm python3 state S syscall write(fd=4) wchan anon_pipe_write blocked=pipe:[449754378] holds_read=pipe:[449754379]
+subreap:   blocked pid 2620570 ppid 2620431 comm cat state S syscall splice(fd=1) wchan pipe_wait_writable blocked=pipe:[449754379] holds_read=pipe:[449754378]
 $ echo $?
 65
 ```
 
 ```console
 $ subreap --timeout-ms 800 --kill-orphans --html lock.html -- sh examples/flock_contention.sh
-subreap: TIMEOUT: the command did not finish within the limit (800 ms); killed 4 processes, reaped 2, 0 survivors still running; 835 ms
-subreap: DEADLOCK AUTOPSY (lock_contention): pid 3999240 (flock) blocked on flock held by pid 3999085 (flock)
-subreap:   blocked pid 3999079 ppid 3999073 comm sh state S syscall wait4 wchan do_wait
-subreap:   blocked pid 3999085 ppid 3999079 comm flock state S syscall wait4 wchan do_wait
-subreap:   sleeping pid 3999087 ppid 3999085 comm sleep state S syscall clock_nanosleep wchan hrtimer_nanosleep
-subreap:   blocked pid 3999240 ppid 3999079 comm flock state S syscall flock(fd=3) wchan locks_lock_inode_wait
+subreap: TIMEOUT: the command did not finish within the limit (800 ms); killed 4 processes, reaped 2, 0 survivors still running; 845 ms
+subreap: DEADLOCK AUTOPSY (lock_contention): pid 2967385 (flock) blocked on flock held by pid 2966745 (flock)
+subreap:   blocked pid 2966718 ppid 2966618 comm sh state S syscall wait4 wchan do_wait
+subreap:   blocked pid 2966745 ppid 2966718 comm flock state S syscall wait4 wchan do_wait
+subreap:   sleeping pid 2966755 ppid 2966745 comm sleep state S syscall clock_nanosleep wchan hrtimer_nanosleep
+subreap:   blocked pid 2967385 ppid 2966718 comm flock state S syscall flock(fd=3) wchan locks_lock_inode_wait
 $ echo $?
 65
 ```
