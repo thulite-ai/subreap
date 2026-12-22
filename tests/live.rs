@@ -2040,10 +2040,22 @@ fn an_output_never_replaces_a_file_of_the_command_or_another_output() {
         );
         assert_eq!(fs::read_to_string(dir.join("job.sh")).unwrap(), script);
     }
-    // A device is no file that could be lost.
-    let out = run("--report /dev/null --html /dev/null -- sh job.sh /dev/null");
+    // A link to a file that is not there yet names that file.
+    std::os::unix::fs::symlink("new", dir.join("link")).unwrap();
+    std::os::unix::fs::symlink("../live-overwrite/link", dir.join("far")).unwrap();
+    for line in [
+        "--report new --evidence link -- sh job.sh",
+        "--html far --report new -- sh job.sh",
+    ] {
+        let out = run(line);
+        assert_eq!(out.status.code(), Some(2), "{line}: {out:?}");
+        assert!(stderr_text(&out).contains(same), "{line}: {out:?}");
+        assert!(!dir.join("new").exists() && !dir.join("ran").exists());
+    }
+    // A device is no file that could be lost, and a link on its own is as good as its target.
+    let out = run("--report /dev/null --html /dev/null --evidence far -- sh job.sh /dev/null");
     assert_eq!(out.status.code(), Some(0), "{out:?}");
-    assert!(dir.join("ran").exists());
+    assert!(dir.join("ran").exists() && dir.join("new").exists());
 }
 
 #[test]
