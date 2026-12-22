@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+A helper that turns itself into a daemon while subreap reads the process table is no longer missed. `/proc` is read one process at a time, so the new process could be absent from the list while its starter had already ended. With `--grace-ms` that could pass a run and leave the daemon running, and `--kill-orphans` could leave it running too. Subreap now reads the table again whenever one of its own children ended during the read and nobody else is seen.
+
 A process whose main thread has ended while its other threads run is now live. The kernel shows such a process as a zombie. Subreap reported it as one, could pass it under `--grace-ms` or `--ignore-zombies`, and left it running after a timeout or with `--kill-orphans`. It is now reported with its test and resources, and cleaned up like any other.
 
 A full or closed stderr no longer crashes subreap with exit 101 after the command finished. The exit code follows the verdict again, and `--report` and `--evidence` are still written. Before, an older receipt stayed in place.

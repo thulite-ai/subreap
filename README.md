@@ -223,7 +223,9 @@ When the command exits, `subreap`:
 
 1. lists every process still below it: **live** ones, and **zombies** (exited
    processes whose exit status nobody collected). A process whose main thread
-   has ended is live while any of its other threads runs;
+   has ended is live while any of its other threads runs. A process that ends
+   while the list is being read may have started another one, so subreap reads
+   the list again;
 2. inspects each live survivor *before* signalling/killing:
    - extracts allowlisted test-runner attribution (`NEXTEST_TEST_NAME`,
      `PYTEST_CURRENT_TEST`, `GO_TEST_NAME`, `CARGO_TEST_NAME`,

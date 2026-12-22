@@ -219,12 +219,27 @@ impl Tracker {
         Ok(found)
     }
 
-    fn live(&self) -> Result<Vec<Proc>, String> {
-        Ok(self
-            .descendants()?
-            .into_iter()
-            .filter(|p| !p.is_zombie())
-            .collect())
+    /// Collects what has exited, then lists every descendant.
+    ///
+    /// `/proc` is read one process at a time. One that starts another and
+    /// ends during the read can hide the new one, so a list that may hide a
+    /// process is read again.
+    fn look(&mut self) -> Result<Vec<Proc>, String> {
+        let end = after(KILL_SETTLE);
+        loop {
+            self.reap()?;
+            let all = self.descendants()?;
+            if !may_hide_one(&all, self.me) || reached(end) {
+                return Ok(all);
+            }
+        }
+    }
+
+    /// Every descendant that still runs, by a `look`.
+    fn live(&mut self) -> Result<Vec<Proc>, String> {
+        let mut all = self.look()?;
+        all.retain(|p| !p.is_zombie());
+        Ok(all)
     }
 
     fn in_cgroup(&self, pid: u32) -> bool {
@@ -291,7 +306,8 @@ impl Tracker {
         &mut self,
         held_subreap_pipes: &[(u64, &'static str)],
     ) -> Result<DeadlockAutopsy, String> {
-        let mut live = self.live()?;
+        let mut live = self.descendants()?;
+        live.retain(|p| !p.is_zombie());
         live.sort_unstable_by_key(|p| p.pid);
         let blocked: Vec<_> = live
             .iter()
@@ -338,7 +354,6 @@ impl Tracker {
         let term_end = after(term_wait);
         let mut termed = BTreeSet::new();
         loop {
-            self.reap()?;
             let live = self.live()?;
             if live.is_empty() {
                 return self.reap();
@@ -355,7 +370,6 @@ impl Tracker {
         }
         let kill_end = after(KILL_SETTLE);
         loop {
-            self.reap()?;
             let live = self.live()?;
             let cg_populated = self
                 .cgroup
@@ -401,8 +415,7 @@ impl Tracker {
         }
         let deadline = after(grace);
         let last = loop {
-            self.reap()?;
-            let now = self.descendants()?;
+            let now = self.look()?;
             let any_live = now.iter().any(|p| !p.is_zombie());
             if !any_live || reached(deadline) || !sys::pending_signals_empty() {
                 break now;
@@ -461,6 +474,13 @@ impl Tracker {
         );
         Ok((found_leaks, settled))
     }
+}
+
+/// True if a list read right after a reap shows nobody running, but a child
+/// of ours that ended during the read. Whoever that child started may be
+/// missing. Anyone who runs hides behind such a child or is listed.
+fn may_hide_one(list: &[Proc], me: u32) -> bool {
+    list.iter().all(Proc::is_zombie) && list.iter().any(|p| p.ppid == me)
 }
 
 fn leak_of(
@@ -1054,6 +1074,28 @@ mod tests {
         let mut by_pid = Tracker::new(me, 0, now);
         by_pid.pidfd_missing = true;
         [Tracker::new(me, 0, now), by_pid]
+    }
+
+    #[test]
+    fn a_list_without_a_runner_is_read_again_if_a_child_ended_meanwhile() {
+        let entry = |id: u32, parent: u32, state: char| {
+            procfs::parse_stat(format!(
+                "{id} (a) {state} {parent} 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 5 0 0"
+            ))
+            .unwrap()
+        };
+        let me = 7;
+        let ours_ended = entry(20, me, 'Z');
+        let theirs_ended = entry(21, 20, 'Z');
+        let running = entry(22, me, 'S');
+        assert!(!may_hide_one(&[], me), "nobody is left");
+        assert!(may_hide_one(std::slice::from_ref(&ours_ended), me));
+        assert!(may_hide_one(
+            &[theirs_ended.clone(), ours_ended.clone()],
+            me
+        ));
+        assert!(!may_hide_one(&[theirs_ended], me), "not ours to collect");
+        assert!(!may_hide_one(&[ours_ended, running], me), "someone is seen");
     }
 
     #[test]
