@@ -908,25 +908,25 @@ fn endpoint(
 fn fix_hint(kind: &str) -> Option<&'static str> {
     match kind {
         "pipe_mutual_deadlock" => Some(
-            "Parent wrote stdin without draining stdout — use communicate() or a separate reader thread.",
+            "Parent wrote stdin without draining stdout. Use communicate() or a separate reader thread.",
         ),
         "pipe_wait_cycle" => Some(
-            "Parent waited for the child before draining its pipe — read stdout/stderr to EOF before wait()/waitpid().",
+            "Parent waited for the child before draining its pipe. Read stdout/stderr to EOF before wait()/waitpid().",
         ),
         "pipe_stall" => Some(
-            "Downstream peer stopped draining the pipe — read concurrently or close unused pipe read ends.",
+            "Downstream peer stopped draining the pipe. Read concurrently or close unused pipe read ends.",
         ),
         "pipe_delay_stall" => Some(
-            "Output filled the 4 KiB pipe buffer while reads were delayed — stream output concurrently instead of buffering until exit.",
+            "Output filled the 4 KiB pipe buffer while reads were delayed. Stream output concurrently instead of buffering until exit.",
         ),
         "lock_contention" => Some(
-            "Processes contended on the same file lock — release flock before waiting, use LOCK_NB with a timeout, or mark lock fds O_CLOEXEC.",
+            "Processes contended on the same file lock. Release flock before waiting, use LOCK_NB with a timeout, or mark lock fds O_CLOEXEC.",
         ),
         "fifo_open_stall" => Some(
-            "Process blocked opening a named pipe (FIFO) with no peer — open with O_NONBLOCK or start the peer concurrently.",
+            "Process blocked opening a named pipe (FIFO) with no peer. Open with O_NONBLOCK or start the peer concurrently.",
         ),
         "wait_stall" => Some(
-            "Parent blocked waiting for a child that never exited — add a bounded wait timeout or inspect why the child stalled.",
+            "Parent blocked waiting for a child that never exited. Add a bounded wait timeout or inspect why the child stalled.",
         ),
         _ => None,
     }
@@ -1300,7 +1300,7 @@ mod tests {
         // Curved cycle loop + fix hint + observed syscall (`vmsplice`, not hardcoded `write`).
         assert!(page.contains("MUTUAL DEADLOCK"));
         assert!(page.contains("C330 40 550 40 648 105"));
-        assert!(page.contains("use communicate() or a separate reader thread"));
+        assert!(page.contains("Use communicate() or a separate reader thread"));
         assert!(page.contains("pipe:222 · vmsplice"));
         assert!(page.contains("pipe:111 · write"));
     }

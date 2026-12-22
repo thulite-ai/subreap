@@ -2050,7 +2050,7 @@ fn examples_pipe_deadlock_diagnoses_pipe_mutual_deadlock_with_curved_html_cycle(
     let page = fs::read_to_string(&html).expect("deadlock html");
     assert!(page.contains("pipe_mutual_deadlock"));
     assert!(page.contains("MUTUAL DEADLOCK"));
-    assert!(page.contains("use communicate() or a separate reader thread"));
+    assert!(page.contains("Use communicate() or a separate reader thread"));
     assert!(page.contains(r#"class="node root timeout""#));
     check_files(
         r"

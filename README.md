@@ -21,7 +21,7 @@ For a real command, the default mode returns 64 for a leak and 65 for a timeout.
 ## Investigate a leak
 
 Run any command as a Linux subreaper (`PR_SET_CHILD_SUBREAPER`) and fail it
-when it leaves a process behind — even one that double-forked, called `setsid`,
+when it leaves a process behind, even one that double-forked, called `setsid`,
 and closed stdin, stdout, and stderr. See advisory test names for live
 leftovers, inspect held ports, locks and RSS before cleanup (subtracting
 inherited supervisor FDs by default), and run a pipe, `flock`, or FIFO

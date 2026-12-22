@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 pub(crate) const HELP: &str = "\
-subreap: catch leaked processes — even double-forked closed-stdio orphans — and
+subreap: catch leaked processes, even double-forked closed-stdio orphans, and
 diagnose pipe or flock deadlocks on Linux (PR_SET_CHILD_SUBREAPER + /proc).
 
 USAGE
