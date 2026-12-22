@@ -24,14 +24,6 @@ macro_rules! say {
     }};
 }
 
-/// `eprint!` that ignores a write error, like [`say!`].
-macro_rules! say_text {
-    ($($arg:tt)*) => {{
-        use std::io::Write as _;
-        let _ = write!(std::io::stderr(), $($arg)*);
-    }};
-}
-
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -168,7 +160,9 @@ fn emit_outputs(
                 color: report::stderr_wants_color(),
             };
             if !(opts.quiet && clean) {
-                say_text!("{}", report.human(render));
+                // Like `say!`; the report brings its own line breaks.
+                let text = report.human(render);
+                let _ = std::io::Write::write_all(&mut std::io::stderr(), text.as_bytes());
             }
             if opts.json {
                 say!("{}", report.json(opts.show_args, opts.show_resources));
