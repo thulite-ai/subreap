@@ -181,19 +181,24 @@ impl Options {
         }
     }
 
-    /// Refuses an output that would destroy a file that the command names, or another output.
+    /// Refuses an output that would destroy a file that the command names or gets open, or
+    /// another output.
     pub(crate) fn check_outputs(&self) -> Result<(), String> {
-        let mut taken: Vec<(PathBuf, String)> = self
-            .command
-            .iter()
-            .filter_map(|word| file_id(Path::new(word)))
-            .map(|id| (id, String::from("is a file the command names")))
-            .collect();
-        for (name, path) in [
+        let outputs = [
             ("--report", &self.report_path),
             ("--html", &self.html_path),
             ("--evidence", &self.evidence_path),
-        ] {
+        ];
+        let named = self
+            .command
+            .iter()
+            .filter_map(|word| file_id(Path::new(word)))
+            .map(|id| (id, String::from("is a file the command names")));
+        let open = open_inputs()
+            .into_iter()
+            .map(|id| (id, String::from("is a file the command gets open")));
+        let mut taken: Vec<(PathBuf, String)> = named.chain(open).collect();
+        for (name, path) in outputs {
             let Some(path) = path else { continue };
             let Some(id) = file_id(path) else { continue };
             if let Some((_, why)) = taken.iter().find(|(other, _)| *other == id) {
@@ -206,6 +211,25 @@ impl Options {
         }
         Ok(())
     }
+}
+
+/// The files that this process was started with, open for reading, such as its standard input.
+#[cfg(unix)]
+fn open_inputs() -> Vec<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::read_dir("/proc/self/fd")
+        .into_iter()
+        .flatten()
+        .flatten()
+        // The mode of the link itself says how the file is open.
+        .filter(|fd| fd.metadata().is_ok_and(|link| link.mode() & 0o400 != 0))
+        .filter_map(|fd| file_id(&fd.path()))
+        .collect()
+}
+
+#[cfg(not(unix))]
+fn open_inputs() -> Vec<PathBuf> {
+    Vec::new()
 }
 
 /// What tells one file from another: every path to a regular file gives the same answer,

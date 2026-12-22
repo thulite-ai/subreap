@@ -2022,6 +2022,24 @@ fn an_output_never_replaces_a_file_of_the_command_or_another_output() {
         assert_eq!(fs::read_to_string(dir.join("job.sh")).unwrap(), script);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "{line}");
     }
+    // A file the command gets on a descriptor, which no word names.
+    for (line, redirect) in [
+        ("--report also.sh -- cat", "<"),
+        ("--html job.sh -- true", "7<"),
+    ] {
+        let out = Command::new("sh")
+            .args(["-c", &format!("exec \"$0\" {line} {redirect} job.sh")])
+            .arg(env!("CARGO_BIN_EXE_subreap"))
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{line}: {out:?}");
+        assert!(
+            stderr_text(&out).contains("is a file the command gets open"),
+            "{out:?}"
+        );
+        assert_eq!(fs::read_to_string(dir.join("job.sh")).unwrap(), script);
+    }
     // A device is no file that could be lost.
     let out = run("--report /dev/null --html /dev/null -- sh job.sh /dev/null");
     assert_eq!(out.status.code(), Some(0), "{out:?}");
