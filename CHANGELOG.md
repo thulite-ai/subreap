@@ -16,7 +16,7 @@ A `/proc` that shows another PID namespace is refused with exit 2 before the com
 
 A hung file system no longer hangs subreap. When a leftover process had a file open on a network or user-space file system whose server had stopped answering, subreap waited for that server before it cleaned anything up. It now takes what the kernel knows already and goes on.
 
-File locks are read from the files a process has open, so each lock is reported with the processes that hold it. A process that merely had the locked file open used to count as a holder, and commands waiting for one lock blamed each other. On btrfs, on layered file systems and in containers, a lock whose taker had ended was missed. Waits in `fcntl` are recognised on current kernels, and only a lock of the same kind on the same bytes counts as being in the way.
+File locks are read from the files a process has open, so each lock is reported with the processes that hold it. A process that merely had the locked file open used to count as a holder, and commands waiting for one lock blamed each other. A lock that a leftover process took by opening the file itself is reported too when subreap has the same file open from its caller. On btrfs, on layered file systems and in containers, a lock whose taker had ended was missed. Waits in `fcntl` are recognised on current kernels, and only a lock of the same kind on the same bytes counts as being in the way.
 
 `lock_wait_cycle` names a lock whose holder waits for the process that wants it, for example a command under `flock` that runs `flock` on the same file again.
 

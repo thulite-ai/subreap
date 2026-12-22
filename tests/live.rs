@@ -1556,6 +1556,22 @@ fn a_lock_left_behind_is_found_with_the_process_that_holds_it() {
     assert_eq!(out.status.code(), Some(64), "{json}");
     assert!(json.contains("\"inherited_fds\":1"), "{json}");
     assert!(json.contains("\"open_locks\":0"), "{json}");
+
+    // A lock on the same file, taken through an open of its own, is.
+    let own = "exec 9>&-; flock \"$LOCKFILE\" sh -c 'echo $$ > \"$PIDFILE\"; exec sleep 30' & \
+               until read -r pid < \"$PIDFILE\" && read -r comm < /proc/$pid/comm \
+               && [ \"$comm\" = sleep ]; do :; done 2>/dev/null";
+    let out = Command::new("sh")
+        .args(["-c", "exec \"$0\" \"$@\" 9>>\"$LOCKFILE\""])
+        .arg(env!("CARGO_BIN_EXE_subreap"))
+        .args(["--json", "--kill-orphans", "--", "sh", "-c", own])
+        .env("LOCKFILE", &lockfile)
+        .env("PIDFILE", dir.join("pid"))
+        .stdin(Stdio::null())
+        .output()
+        .expect("run sh");
+    let json = report(&out);
+    assert_eq!(json.matches("\"open_locks\":1").count(), 2, "{json}");
 }
 
 const PIPE_DEADLOCK_PY: &str = r#"

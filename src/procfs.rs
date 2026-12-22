@@ -813,17 +813,31 @@ fn file_of_fd(task: u32, fd: u32) -> Option<FileId> {
     Some((major, minor, inode))
 }
 
+/// The locks on the files this process has open, which its caller passed down.
+fn passed_down_locks() -> BTreeSet<FileLock> {
+    fs::read_dir("/proc/self/fdinfo")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| read_bounded(entry.path(), TABLE_PROC_MAX))
+        .flat_map(|raw| parse_fd_locks(&String::from_utf8_lossy(&raw)))
+        .collect()
+}
+
 /// The locks a process holds through its descriptor `fd`. A file that the
 /// caller passed down can carry a lock of the caller, which stays when this
-/// process ends, so there only what the process took itself counts.
+/// process ends, so such a lock counts only if the process took it itself.
+/// Subreap has the same open file then, and sees the lock too. It does not see
+/// one that was taken through another open of the same path.
 fn locks_through(p: &Proc, fd: &str, passed_down: bool, complete: &mut bool) -> Vec<FileLock> {
     let path = format!("/proc/{}/fdinfo/{fd}", p.task_to_read());
     let Some(raw) = inspected(path, TABLE_PROC_MAX, complete) else {
         return Vec::new();
     };
     let mut locks = parse_fd_locks(&String::from_utf8_lossy(&raw));
-    if passed_down {
-        locks.retain(|lock| lock.taker == Some(p.pid));
+    if passed_down && !locks.is_empty() {
+        let theirs = passed_down_locks();
+        locks.retain(|lock| lock.taker == Some(p.pid) || !theirs.contains(lock));
     }
     locks
 }
