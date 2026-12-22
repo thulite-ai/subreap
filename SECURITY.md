@@ -58,8 +58,11 @@ Only the latest release gets fixes.
   terminal summary escape all C0/DEL/C1 control characters (`\n`, `\r`, `\t`,
   ANSI `\x1b`, 8-bit CSI `\x9b`), Unicode line/paragraph separators, and
   bidirectional override/isolate controls so a descendant cannot inject
-  newlines, terminal escapes, or CI workflow commands (such as GitHub Actions
-  `::error::...`) into logs.
+  newlines or terminal escapes into logs. A name cannot act as a CI workflow
+  command either. GitHub Actions obeys `::error::...` only at the start of a
+  line, and every line starts with `subreap: `. It obeys `##[error]...`
+  anywhere in a line, as Azure Pipelines does `##vso[...]`, so these are
+  printed with an escape.
   Invalid UTF-8 bytes in names, arguments and attributed tests are shown
   as `\xNN`. Literal backslashes are doubled. HTML uses escaped text
   nodes, local links, native controls and a policy that blocks scripts.

@@ -3,37 +3,53 @@
 
 use std::fmt::Write as _;
 
-/// True if `c` is a Unicode bidirectional control or line/paragraph separator
-/// that should be escaped in both JSON strings and human terminal output.
-pub(crate) fn is_bidi_or_line_sep(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-    )
+/// Control characters, line separators, and characters that hide or reorder
+/// text. JSON strings and terminal output both escape them.
+pub(crate) fn is_unsafe(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}'
+                | '\u{61c}'
+                | '\u{180e}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{feff}'
+                | '\u{fff9}'..='\u{fffb}'
+                | '\u{e0000}'..='\u{e007f}'
+        )
+}
+
+/// True if `rest` starts a command that a CI runner obeys anywhere in a log
+/// line, such as `##[error]` or `##vso[`. Characters that are not ASCII do not
+/// count, since a runner may skip invisible ones.
+pub(crate) fn starts_log_command(rest: &str) -> bool {
+    rest.strip_prefix('#').is_some_and(|rest| {
+        let mut chars = rest.chars().filter(char::is_ascii);
+        chars.next() == Some('#') && chars.find(|c| !c.is_ascii_alphabetic()) == Some('[')
+    })
 }
 
 /// Appends `text` to `out` as a JSON string literal, quotes included.
 ///
-/// Escapes quotes, backslashes, all C0/DEL/C1 control characters, Unicode
-/// line/paragraph separators, and bidirectional override/isolate controls.
+/// Escapes quotes, backslashes, what [`is_unsafe`] names, and the start of a CI
+/// log command.
 pub(crate) fn push_string(out: &mut String, text: &str) {
     out.push('"');
-    for c in text.chars() {
+    for (at, c) in text.char_indices() {
         match c {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() || is_bidi_or_line_sep(c) => {
-                write!(out, "\\u{:04x}", u32::from(c)).ok();
+            c if is_unsafe(c) => {
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    write!(out, "\\u{unit:04x}").ok();
+                }
             }
+            '#' if starts_log_command(&text[at..]) => out.push_str("\\u0023"),
             c => out.push(c),
         }
     }
@@ -92,6 +108,14 @@ mod tests {
             quoted("\u{1b}\u{9b}\u{202e}\u{2066}\u{2028}"),
             "\"\\u001b\\u009b\\u202e\\u2066\\u2028\""
         );
+        assert_eq!(
+            quoted("\u{ad}\u{180e}\u{200b}\u{2060}\u{feff}\u{fff9}\u{e0041}"),
+            "\"\\u00ad\\u180e\\u200b\\u2060\\ufeff\\ufff9\\udb40\\udc41\""
+        );
         assert_eq!(quoted("é"), "\"é\"");
+        assert_eq!(
+            quoted("##[a]b #é#[c] ##vso[d] #[e] ## f[g]"),
+            "\"\\u0023#[a]b \\u0023é#[c] \\u0023#vso[d] #[e] ## f[g]\""
+        );
     }
 }

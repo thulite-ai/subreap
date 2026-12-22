@@ -26,7 +26,9 @@ Help or version text that cannot be written to standard output is an error with 
 
 A command line that is refused, for example for a misspelled option, turns an older receipt at its `--evidence` path into `unknown`. It used to stay there and say `pass`.
 
-Errors before the start of the command, such as a misspelled option or a program that does not exist, print the name with escapes for control characters and characters that reorder text, as reports do.
+A process name such as `##[add-mask]a` cannot act as a command in the log of a CI runner. GitHub Actions and Azure Pipelines obey this form anywhere in a line, and only `::error::` was covered.
+
+Errors before the start of the command, such as a misspelled option or a program that does not exist, print the name with escapes for control characters and characters that hide or reorder text, as reports do.
 
 The HTML report keeps its process and wait diagrams at a readable size on phones, where they scroll sideways. Each process shows its outcome beside its name, and the wait diagram fits a window 1,000 pixels wide. Signs such as `->` and `!=` appear as typed. The header and panels are solid, so nothing behind them is blurred.
 

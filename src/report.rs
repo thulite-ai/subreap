@@ -57,17 +57,19 @@ pub(crate) fn escape_human(text: &str) -> String {
 
 /// Terminal rendering for strings that already contain `proc_text` escapes.
 /// C1 scalars such as U+009B need a distinct spelling from raw byte 0x9b.
+/// Every line starts with `subreap: `, so a CI runner finds only the commands
+/// that it obeys anywhere in a line, such as `##[error]`.
 pub(crate) fn escape_controls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+    for (at, c) in text.char_indices() {
         match c {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_ascii_control() => {
+            c if c.is_ascii_control() || json::starts_log_command(&text[at..]) => {
                 write!(out, "\\x{:02x}", u32::from(c)).ok();
             }
-            c if c.is_control() || json::is_bidi_or_line_sep(c) => {
+            c if json::is_unsafe(c) => {
                 write!(out, "\\u{{{:04x}}}", u32::from(c)).ok();
             }
             c => out.push(c),
@@ -1132,6 +1134,12 @@ mod tests {
             ("\u{009b}".as_bytes(), r"\u{009b}"),
             (b"\x9b", r"\x9b"),
             ("\u{202e}".as_bytes(), r"\u{202e}"),
+            (
+                "\u{ad}\u{180e}\u{200b}\u{2060}\u{feff}\u{fff9}\u{e0041}".as_bytes(),
+                r"\u{00ad}\u{180e}\u{200b}\u{2060}\u{feff}\u{fff9}\u{e0041}",
+            ),
+            (b"##[a] #[b] ##vso[c]", r"\x23#[a] #[b] \x23#vso[c]"),
+            (br"\x23#[a]", r"\\x23#[a]"),
             (br"\u{202e}", r"\\u{202e}"),
             (b"\xff", r"\xff"),
             (br"\xff", r"\\xff"),
