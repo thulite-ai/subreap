@@ -485,17 +485,17 @@ fn path_value(
     inline: Option<String>,
     rest: &mut impl Iterator<Item = OsString>,
 ) -> Result<PathBuf, String> {
-    let raw = if let Some(v) = inline {
-        OsString::from(v)
-    } else {
-        rest.next()
-            .ok_or_else(|| format!("{name} needs a file path"))?
+    let raw = match inline {
+        Some(v) => Some(OsString::from(v)),
+        // A word of its own that starts with `-` is the next option. `--report=-x` and
+        // `--report ./-x` name a file called that.
+        None => rest
+            .next()
+            .filter(|word| !word.as_encoded_bytes().starts_with(b"-")),
     };
-    // A word that starts with `-` is the next option; `./-x` names a file called that.
-    if raw.is_empty() || raw.as_encoded_bytes().starts_with(b"-") {
-        return Err(format!("{name} needs a file path"));
-    }
-    Ok(PathBuf::from(raw))
+    raw.filter(|word| !word.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| format!("{name} needs a file path"))
 }
 
 fn number(name: &str, text: &str) -> Result<u64, String> {
@@ -579,6 +579,11 @@ mod tests {
             let err = parse_strs(&["--report", next, "--", "x"]).unwrap_err();
             assert_eq!(err, "--report needs a file path", "{next}");
         }
+        // Behind `=` it is clear what is meant.
+        assert_eq!(
+            run(&["--report=-x", "--", "x"]).report_path,
+            Some("-x".into())
+        );
         assert!(parse_strs(&["--evidence"]).is_err());
         assert!(parse_strs(&["--evidence=", "--", "x"]).is_err());
     }
