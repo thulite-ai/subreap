@@ -151,6 +151,14 @@ pub(crate) fn is_below(start: &Proc, root: u32) -> bool {
     false
 }
 
+/// Whether `/proc` shows the PID namespace this process is in. In the table of
+/// another one the same numbers are other processes, and the children of this
+/// one are not where their numbers say.
+pub(crate) fn is_own_table() -> io::Result<bool> {
+    let shown = fs::read_link("/proc/self")?;
+    Ok(shown.to_str().and_then(|s| s.parse().ok()) == Some(std::process::id()))
+}
+
 /// Every process the caller can see. A process that exits while the table is
 /// being read is simply missing from it.
 pub(crate) fn snapshot() -> io::Result<Vec<Proc>> {

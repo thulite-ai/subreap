@@ -33,6 +33,7 @@ const WNOHANG: c_int = 1;
 const ECHILD: i32 = 10;
 const EINTR: i32 = 4;
 const ESRCH: i32 = 3;
+const EPERM: i32 = 1;
 const ENOSYS: i32 = 38;
 /// `__NR_pidfd_send_signal` (Linux 5.1): the same number on x86-64 and 64-bit Arm.
 const SYS_PIDFD_SEND_SIGNAL: c_long = 424;
@@ -240,7 +241,8 @@ pub(crate) enum PidFdOpen {
     Opened(PidFd),
     /// No process has that pid any more.
     Gone,
-    /// The kernel has no `pidfd_open` (before Linux 5.3).
+    /// The kernel has no `pidfd_open` (before Linux 5.3), or a container
+    /// does not allow it.
     Unsupported,
 }
 
@@ -264,7 +266,9 @@ pub(crate) fn pidfd_open(pid: u32) -> io::Result<PidFdOpen> {
     let err = io::Error::last_os_error();
     match err.raw_os_error() {
         Some(ESRCH) => Ok(PidFdOpen::Gone),
-        Some(ENOSYS) => Ok(PidFdOpen::Unsupported),
+        // The call itself never fails with EPERM: a seccomp filter that does
+        // not know it does.
+        Some(ENOSYS | EPERM) => Ok(PidFdOpen::Unsupported),
         _ => Err(err),
     }
 }

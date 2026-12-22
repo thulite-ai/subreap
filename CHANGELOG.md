@@ -8,6 +8,10 @@ A process whose main thread has ended while its other threads run is now live. T
 
 A signal that is ignored when subreap starts stays ignored, for the command too. A shell ignores Ctrl-C for a job in the background, and subreap turned it on again, so the command ended where it would have gone on.
 
+`--kill-orphans` and the timeout work in a container whose profile refuses process handles (`pidfd_open`). Every signal used to be dropped there, and the leftovers kept running.
+
+A `/proc` that shows another PID namespace is refused with exit 2 before the command starts. Subreap used to look its own number up in the wrong table and list strangers as leaks. A leftover process that `/proc` hides, as `hidepid` does, now ends the run with exit 2 too, not with a clean report.
+
 A full or closed stderr no longer crashes subreap with exit 101 after the command finished. The exit code follows the verdict again, and `--report` and `--evidence` are still written. Before, an older receipt stayed in place.
 
 The HTML report keeps its process and wait diagrams at a readable size on phones, where they scroll sideways. Each process shows its outcome beside its name, and the wait diagram fits a window 1,000 pixels wide. Signs such as `->` and `!=` appear as typed. The header and panels are solid, so nothing behind them is blurred.

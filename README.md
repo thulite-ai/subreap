@@ -411,6 +411,10 @@ companion reports.
 - **Linux only.** Requires `PR_SET_CHILD_SUBREAPER` (Linux 3.4+) and `/proc`
   on x86-64 or 64-bit Arm. On any other system the binary builds, says it
   cannot supervise anything, runs nothing, and exits 2.
+- **`/proc` has to show the same PID namespace.** In a container made without a
+  `/proc` of its own, subreap says so, runs nothing, and exits 2. If a mount
+  option such as `hidepid` hides a process the command left, it exits 2 at the
+  end, since it cannot say what is there.
 - **Zombies count unless `--ignore-zombies` is set.** Adopted zombies are
   reaped mid-run and at exit, and counted as leaks by default because their
   starter did not wait for them.

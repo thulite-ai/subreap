@@ -655,6 +655,69 @@ fn a_signal_the_caller_ignores_stays_ignored_in_the_command() {
     }
 }
 
+// ---- what the surroundings allow ----
+
+/// Runs its arguments with `pidfd_open` answered by EPERM, as a container
+/// profile that does not know the call answers.
+const WITHOUT_PIDFD: &str = r#"
+import ctypes, os, struct, sys
+
+LOAD, IF_EQUAL, RETURN = 0x20, 0x15, 0x06
+ERRNO_EPERM, ALLOW = 0x00050001, 0x7FFF0000
+steps = [(LOAD, 0, 0, 0), (IF_EQUAL, 0, 1, 434), (RETURN, 0, 0, ERRNO_EPERM), (RETURN, 0, 0, ALLOW)]
+code = ctypes.create_string_buffer(b"".join(struct.pack("HBBI", *step) for step in steps))
+program = ctypes.create_string_buffer(struct.pack("HP", len(steps), ctypes.addressof(code)))
+libc = ctypes.CDLL(None, use_errno=True)
+for call in [(38, 1, 0, 0, 0), (22, 2, ctypes.addressof(program))]:
+    if libc.prctl(*[ctypes.c_ulong(value) for value in call]) != 0:
+        sys.exit(f"prctl: {os.strerror(ctypes.get_errno())}")
+os.execv(sys.argv[1], sys.argv[1:])
+"#;
+
+#[test]
+fn orphans_are_killed_where_a_container_refuses_process_handles() {
+    let dir = scratch("no-pidfd");
+    let pidfile = dir.join("pid");
+    let script = "( setsid sleep 30 & echo $! > \"$PIDFILE\" )";
+    let out = Command::new("python3")
+        .args(["-c", WITHOUT_PIDFD, env!("CARGO_BIN_EXE_subreap")])
+        .args(["--json", "--kill-orphans", "--", "sh", "-c", script])
+        .env("PIDFILE", &pidfile)
+        .output()
+        .expect("run python3");
+    let json = report(&out);
+    assert_eq!(out.status.code(), Some(64), "{json}");
+    assert_eq!(number(&json, "killed"), 1, "{json}");
+    assert_eq!(number(&json, "survivors"), 0, "{json}");
+}
+
+#[test]
+fn a_process_table_of_another_namespace_is_refused() {
+    let within = |options: &[&str], command: &[&str]| {
+        Command::new("unshare")
+            .args(["--user", "--map-root-user", "--pid", "--fork"])
+            .args(options)
+            .args(command)
+            .output()
+    };
+    let allowed =
+        |options: &[&str]| within(options, &["true"]).is_ok_and(|out| out.status.success());
+    if !allowed(&["--mount-proc"]) {
+        eprintln!("skipped: no new PID namespace may be made here");
+        return;
+    }
+    let subreap = [env!("CARGO_BIN_EXE_subreap"), "--", "echo", "ran"];
+    // The numbers in `/proc` are those of the namespace outside.
+    let out = within(&[], &subreap).expect("run unshare");
+    assert_eq!(out.status.code(), Some(2), "{}", stderr_text(&out));
+    assert!(stderr_text(&out).contains("another PID namespace"));
+    assert!(out.stdout.is_empty(), "the command must not start");
+
+    let out = within(&["--mount-proc"], &subreap).expect("run unshare");
+    assert_eq!(out.status.code(), Some(0), "{}", stderr_text(&out));
+    assert_eq!(out.stdout, b"ran\n");
+}
+
 // ---- streams and pipes ----
 
 #[test]

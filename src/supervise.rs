@@ -98,7 +98,8 @@ struct Tracker {
     statuses: BTreeMap<u32, String>,
     /// Adopted zombies collected while the command was still running.
     mid_run: Vec<Leak>,
-    /// Set once the kernel answered `ENOSYS` to `pidfd_open` (before 5.3).
+    /// Set once `pidfd_open` turned out not to be there (before Linux 5.3) or
+    /// not to be allowed.
     pidfd_missing: bool,
     /// Read `/proc/<pid>/cmdline` into the report. Off unless `--show-args`.
     show_args: bool,
@@ -153,8 +154,9 @@ impl Tracker {
         });
     }
 
-    /// Collects every child that has exited, without blocking.
-    fn reap(&mut self) -> Result<(), String> {
+    /// Collects every child that has exited, without blocking, and says
+    /// whether there are others.
+    fn reap(&mut self) -> Result<bool, String> {
         loop {
             match sys::reap_any().map_err(|e| format!("waitpid failed: {e}"))? {
                 Reaped::Child(pid, status) => {
@@ -163,7 +165,8 @@ impl Tracker {
                     self.statuses.insert(pid, how.clone());
                     self.record_for(Some(pid), "reaped", format!("reaped pid {pid} ({how})"));
                 }
-                Reaped::NoneReady | Reaped::NoChildren => return Ok(()),
+                Reaped::NoneReady => return Ok(true),
+                Reaped::NoChildren => return Ok(false),
             }
         }
     }
@@ -224,11 +227,19 @@ impl Tracker {
     /// `/proc` is read one process at a time. One that starts another and
     /// ends during the read can hide the new one, so a list that may hide a
     /// process is read again.
+    ///
+    /// A child stays in the table until it is collected here. If the kernel
+    /// says there is one and `/proc` does not, the list cannot be trusted.
     fn look(&mut self) -> Result<Vec<Proc>, String> {
         let end = after(KILL_SETTLE);
         loop {
-            self.reap()?;
+            let children = self.reap()?;
             let all = self.descendants()?;
+            if children && !lists_a_child(&all, self.me) {
+                return Err(String::from(
+                    "a process the command left is still there, but /proc does not show it (is it mounted with hidepid?)",
+                ));
+            }
             if !may_hide_one(&all, self.me) || reached(end) {
                 return Ok(all);
             }
@@ -356,7 +367,8 @@ impl Tracker {
         loop {
             let live = self.live()?;
             if live.is_empty() {
-                return self.reap();
+                self.reap()?;
+                return Ok(());
             }
             let fresh: Vec<Proc> = live
                 .into_iter()
@@ -395,7 +407,8 @@ impl Tracker {
             self.signal(&live, &[sys::SIGKILL], "SIGKILL");
             thread::sleep(SCAN_POLL);
         }
-        self.reap()
+        self.reap()?;
+        Ok(())
     }
 
     /// Looks at what the command left behind. Returns the leaks (with
@@ -480,7 +493,11 @@ impl Tracker {
 /// of ours that ended during the read. Whoever that child started may be
 /// missing. Anyone who runs hides behind such a child or is listed.
 fn may_hide_one(list: &[Proc], me: u32) -> bool {
-    list.iter().all(Proc::is_zombie) && list.iter().any(|p| p.ppid == me)
+    list.iter().all(Proc::is_zombie) && lists_a_child(list, me)
+}
+
+fn lists_a_child(list: &[Proc], me: u32) -> bool {
+    list.iter().any(|p| p.ppid == me)
 }
 
 fn leak_of(
@@ -722,7 +739,11 @@ fn setup_tiny_pipes(cmd: &mut Command, pipe_delay_ms: u64) -> Result<TinyPipes, 
 }
 
 fn init_supervisor() -> Result<(), String> {
-    procfs::snapshot().map_err(|e| format!("cannot read /proc: {e}"))?;
+    if !procfs::is_own_table().map_err(|e| format!("cannot read /proc: {e}"))? {
+        return Err(String::from(
+            "/proc shows another PID namespace, so subreap cannot see what the command leaves; mount one for this namespace, as `unshare --mount-proc` does",
+        ));
+    }
     sys::set_child_subreaper().map_err(|e| {
         format!("cannot become a subreaper (PR_SET_CHILD_SUBREAPER, Linux 3.4 or later): {e}")
     })?;
@@ -1088,14 +1109,16 @@ mod tests {
         let ours_ended = entry(20, me, 'Z');
         let theirs_ended = entry(21, 20, 'Z');
         let running = entry(22, me, 'S');
+        let theirs = [theirs_ended.clone()];
         assert!(!may_hide_one(&[], me), "nobody is left");
         assert!(may_hide_one(std::slice::from_ref(&ours_ended), me));
-        assert!(may_hide_one(
-            &[theirs_ended.clone(), ours_ended.clone()],
-            me
-        ));
-        assert!(!may_hide_one(&[theirs_ended], me), "not ours to collect");
-        assert!(!may_hide_one(&[ours_ended, running], me), "someone is seen");
+        assert!(may_hide_one(&[theirs_ended, ours_ended.clone()], me));
+        assert!(!may_hide_one(&theirs, me), "not ours to collect");
+        let list = [ours_ended, running];
+        assert!(!may_hide_one(&list, me), "someone is seen");
+        // A child the kernel still counts has to be in the list.
+        assert!(lists_a_child(&list, me));
+        assert!(!lists_a_child(&theirs, me) && !lists_a_child(&[], me));
     }
 
     #[test]
