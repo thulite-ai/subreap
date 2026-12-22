@@ -1782,6 +1782,26 @@ fn a_refused_command_line_retires_an_older_receipt() {
     );
 }
 
+#[test]
+fn a_hostile_argument_does_not_reach_the_terminal() {
+    let name = "a\nb\r\u{1b}[2K\u{202e}\u{2028}";
+    for args in [
+        &["--", name][..],
+        &[&format!("--{name}")],
+        &["--grace-ms", name, "--", "true"],
+        &["--cgroup-root", name, "--", "true"],
+    ] {
+        let (out, _) = run(args, &[]);
+        let text = stderr_text(&out);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {text}");
+        assert!(
+            !text.contains(['\r', '\u{1b}', '\u{202e}', '\u{2028}']),
+            "{text}"
+        );
+        assert!(text.contains(r"a\nb\r\x1b[2K\u{202e}\u{2028}"), "{text}");
+    }
+}
+
 const HTML_ORPHAN: &str = r"
 import os, socket, time
 pid = os.fork()

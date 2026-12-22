@@ -81,6 +81,7 @@ fn main() -> ExitCode {
         Ok(Parsed::Run(opts)) => run(&opts),
         Ok(Parsed::Demo(opts)) => run_demo(&opts),
         Err(message) => {
+            let message = report::escape_controls(&message);
             say!("subreap: {message}\nTry `subreap --help`.");
             retire_receipts(&args);
             ExitCode::from(report::EXIT_SETUP)
@@ -189,7 +190,7 @@ fn emit_outputs(
             status
         }
         Err(message) => {
-            say!("subreap: {message}");
+            say!("subreap: {}", report::escape_controls(message));
             report::EXIT_SETUP
         }
     };
