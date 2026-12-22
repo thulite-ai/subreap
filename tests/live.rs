@@ -1014,7 +1014,7 @@ while not os.path.exists(os.environ["READY"]) and time.monotonic() < end:
     let file_json = fs::read_to_string(&report_file).expect("report file");
     assert_valid_json(&file_json);
 
-    // Every single line of human output must be prefixed with `subreap: ` — no forged `::error::` line!
+    // Every line starts with `subreap: `, so no name can forge an `::error::` line.
     for line in human.lines() {
         assert!(
             line.starts_with("subreap: "),
