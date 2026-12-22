@@ -1,7 +1,7 @@
 //! Static offline HTML report in the Thulite "Vein" aesthetic, matching
 //! `scopedrift`'s calm, architectural monochrome layout: pure `#000000` OLED
 //! ground, sparse static starfield, subtle SVG grain, embedded Space Grotesk
-//! and `JetBrains` Mono (SIL OFL 1.1), sticky obsidian glass bar, single-row
+//! and `JetBrains` Mono (SIL OFL 1.1), sticky solid bar, single-row
 //! verdict bar, and calm `1px` hairline SVG diagrams.
 //!
 //! Dynamic text is confined to escaped text nodes. Fragment IDs are numeric.
@@ -34,9 +34,9 @@ const HEAD_POST_FONTS: &str = r##"
   color-scheme:dark;
   --ink-0:#000000;
   --ink-1:#070709;
-  --surface:rgb(12 12 15 / 0.84);
+  --surface:#0a0a0d;
   --surface-solid:#09090c;
-  --surface-hover:rgb(22 22 27 / 0.92);
+  --surface-hover:#15151a;
   --line:rgb(255 255 255 / 0.09);
   --line-strong:rgb(255 255 255 / 0.18);
   --calcite:#f3f3f3;
@@ -71,9 +71,7 @@ html,body{
   top:0;
   z-index:10;
   border-bottom:1px solid var(--line);
-  background:rgb(0 0 0 / 0.72);
-  backdrop-filter:blur(10px);
-  -webkit-backdrop-filter:blur(10px);
+  background:var(--ink-0);
 }
 .bar-inner,.top,main,footer{max-width:1180px;margin-inline:auto;padding-inline:28px}
 .bar-inner{display:flex;align-items:center;justify-content:space-between;min-height:60px;gap:16px}
@@ -179,7 +177,8 @@ h2{margin:0;font:500 1.05rem/1.35 var(--font-sans);letter-spacing:-.015em;color:
 .hint small{display:block;font:500 0.72rem/1.4 var(--font-mono);letter-spacing:.1em;text-transform:uppercase;color:var(--open);margin-bottom:4px}
 .hint p{margin:0;font-size:0.9rem;color:var(--calcite-2)}
 .viewport{overflow:auto;margin-top:16px;padding:4px 0}
-.diagram{display:block;width:100%;height:auto;min-width:var(--w)}
+.diagram{display:block;width:100%;height:auto;min-width:var(--w);max-width:calc(1.1*var(--w))}
+#autopsy .diagram{margin-inline:auto}
 .diagram text{font:400 12.5px var(--font-mono);fill:var(--calcite);white-space:pre}
 .diagram .sub{font-size:11.5px;fill:var(--hornblende)}
 .diagram .strong{font-weight:500;fill:var(--calcite)}
@@ -211,7 +210,7 @@ article:target{border-color:var(--line-strong)}
 dl{display:grid;grid-template-columns:minmax(120px,20%) 1fr;gap:6px 16px;margin:0}
 dt{font:400 0.75rem/1.6 var(--font-mono);letter-spacing:.08em;text-transform:uppercase;color:var(--hornblende)}
 dd{margin:0;font:400 0.82rem/1.6 var(--font-mono);color:var(--calcite);white-space:pre-wrap;overflow-wrap:anywhere}
-#zoom:checked~.viewport .diagram{width:145%;min-width:calc(1.45*var(--w))}
+#zoom:checked~.viewport .diagram{width:145%;min-width:calc(1.45*var(--w));max-width:none}
 #waits:checked~.viewport .child-wait{opacity:.18}
 summary{cursor:pointer;list-style:none;font:500 0.95rem/1.3 var(--font-sans);color:var(--calcite);display:flex;align-items:center;justify-content:space-between}
 #resources details{margin-top:10px;padding:12px 16px;background:var(--ink-0)}
@@ -248,8 +247,6 @@ footer{padding-bottom:52px}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 @media (prefers-reduced-transparency:reduce){
   .grain{display:none}
-  .bar{backdrop-filter:none;-webkit-backdrop-filter:none;background:var(--ink-0)}
-  section,article,details,.verdict{background:var(--surface-solid)}
 }
 @media (prefers-contrast:more){
   :root{--line:rgb(255 255 255 / 0.24);--line-strong:rgb(255 255 255 / 0.42);--calcite-2:#d6d6d6;--hornblende:#c4c4c4}
@@ -268,11 +265,10 @@ footer{padding-bottom:52px}
 }
 @media print{
   .sky,.grain{display:none}
-  .bar{position:static;background:var(--ink-0);backdrop-filter:none}
+  .bar{position:static}
   article{display:block}
   .viewport{overflow:visible}
   .diagram{min-width:0}
-  section,article,details,.verdict{background:var(--surface-solid)}
 }
 </style></head><body>
 <svg class="sky" viewBox="0 0 1600 1000" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
@@ -721,13 +717,13 @@ fn blocked<'a>(r: &Report, p: &'a BlockedProc, detected: bool) -> Node<'a> {
     node
 }
 
-/// Calm, readable cards with `56 px` per-depth indentation and a `980 px`
-/// minimum `viewBox` width so `12.5 px` SVG monospace renders at native 1:1
-/// scale matching the page body on desktop screens.
+/// Calm, readable cards with `56 px` per-depth indentation and an `880 px`
+/// minimum `viewBox` width, so both drawings fit a `1000 px` window and
+/// `12.5 px` SVG monospace is never drawn below its own size.
 const STEP: usize = 56;
 const ROW: usize = 80;
 const CARD_WIDTH: usize = 760;
-const MIN_VIEWBOX_WIDTH: usize = 980;
+const MIN_VIEWBOX_WIDTH: usize = 880;
 
 struct Row {
     index: usize,
@@ -1003,11 +999,11 @@ fn render_mutual_cycle(
         .unwrap_or("unknown");
     write!(
         out,
-        r#"<g class="pipe-dependency"><path class="edge pipe cycle" d="M230 105 C360 40 620 40 748 105" marker-end="url(#tip-err)"/>
-<text x="490" y="18" class="edge-label">{}</text><text x="490" y="36" class="sub edge-label">wchan {}</text></g>
-<g class="pipe-dependency"><path class="edge pipe cycle" d="M750 137 C620 202 360 202 232 137" marker-end="url(#tip-err)"/>
-<text x="490" y="212" class="edge-label">{}</text><text x="490" y="230" class="sub edge-label">wchan {}</text></g>
-<text x="490" y="125" class="cycle-badge">MUTUAL DEADLOCK</text>"#,
+        r#"<g class="pipe-dependency"><path class="edge pipe cycle" d="M230 105 C330 40 550 40 648 105" marker-end="url(#tip-err)"/>
+<text x="440" y="18" class="edge-label">{}</text><text x="440" y="36" class="sub edge-label">wchan {}</text></g>
+<g class="pipe-dependency"><path class="edge pipe cycle" d="M650 137 C550 202 330 202 232 137" marker-end="url(#tip-err)"/>
+<text x="440" y="212" class="edge-label">{}</text><text x="440" y="230" class="sub edge-label">wchan {}</text></g>
+<text x="440" y="125" class="cycle-badge">MUTUAL DEADLOCK</text>"#,
         text(&label_ab),
         short(wchan_a, 48),
         text(&label_ba),
@@ -1027,7 +1023,7 @@ fn render_mutual_cycle(
         &ctx.endpoints,
         edge_ab.to_pid,
         &edge_ab.relation,
-        752,
+        652,
         121,
     );
 }
@@ -1042,8 +1038,8 @@ fn render_linear_edge(out: &mut String, edge: &WaitEdge, y: usize, ctx: &GraphCo
     let wchan = ctx.chans.get(&edge.from_pid).copied().unwrap_or("unknown");
     write!(
         out,
-        r#"<g class="{kind}" transform="translate(0 {y})"><path class="edge {class}" d="M232 0H746" marker-end="url(#{marker})"/>
-<text x="490" y="-10" class="edge-label">{}</text><text x="490" y="18" class="sub edge-label">wchan {}</text>"#,
+        r#"<g class="{kind}" transform="translate(0 {y})"><path class="edge {class}" d="M232 0H646" marker-end="url(#{marker})"/>
+<text x="440" y="-10" class="edge-label">{}</text><text x="440" y="18" class="sub edge-label">wchan {}</text>"#,
         text(&label),
         short(wchan, 48)
     )
@@ -1056,7 +1052,7 @@ fn render_linear_edge(out: &mut String, edge: &WaitEdge, y: usize, ctx: &GraphCo
         8,
         0,
     );
-    endpoint(out, &ctx.endpoints, edge.to_pid, &edge.relation, 752, 0);
+    endpoint(out, &ctx.endpoints, edge.to_pid, &edge.relation, 652, 0);
     out.push_str("</g>");
 }
 
@@ -1303,7 +1299,7 @@ mod tests {
         assert!(page.contains(r#"class="node root timeout""#));
         // Curved cycle loop + fix hint + observed syscall (`vmsplice`, not hardcoded `write`).
         assert!(page.contains("MUTUAL DEADLOCK"));
-        assert!(page.contains("C360 40 620 40 748 105"));
+        assert!(page.contains("C330 40 550 40 648 105"));
         assert!(page.contains("use communicate() or a separate reader thread"));
         assert!(page.contains("pipe:222 · vmsplice"));
         assert!(page.contains("pipe:111 · write"));
