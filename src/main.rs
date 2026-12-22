@@ -32,14 +32,6 @@ macro_rules! say_text {
     }};
 }
 
-/// `println!` that ignores a write error, so `subreap --help | head` exits 0.
-macro_rules! say_out {
-    ($($arg:tt)*) => {{
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stdout(), $($arg)*);
-    }};
-}
-
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -81,20 +73,27 @@ fn main() -> ExitCode {
     }
 
     match cli::parse(std::env::args_os().skip(1)) {
-        Ok(Parsed::Help) => {
-            say_out!("{}", cli::HELP);
-            ExitCode::SUCCESS
-        }
-        Ok(Parsed::Version) => {
-            say_out!("subreap {}", env!("CARGO_PKG_VERSION"));
-            ExitCode::SUCCESS
-        }
+        Ok(Parsed::Help) => print_out(cli::HELP),
+        Ok(Parsed::Version) => print_out(concat!("subreap ", env!("CARGO_PKG_VERSION"))),
         Ok(Parsed::Run(opts)) => run(&opts),
         Ok(Parsed::Demo(opts)) => run_demo(&opts),
         Err(message) => {
             say!("subreap: {message}\nTry `subreap --help`.");
             ExitCode::from(report::EXIT_SETUP)
         }
+    }
+}
+
+/// Writes one text to stdout. A reader that left early, such as `head`, is not an error.
+fn print_out(text: &str) -> ExitCode {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    match writeln!(out, "{text}").and_then(|()| out.flush()) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+            say!("subreap: cannot write to stdout: {e}");
+            ExitCode::from(report::EXIT_SETUP)
+        }
+        _ => ExitCode::SUCCESS,
     }
 }
 

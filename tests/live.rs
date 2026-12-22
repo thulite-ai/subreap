@@ -989,6 +989,29 @@ fn help_and_version_refuse_an_inline_value() {
 }
 
 #[test]
+fn a_failed_write_is_an_error_and_an_early_reader_is_not() {
+    let full = || fs::File::create("/dev/full").expect("/dev/full");
+    for arg in ["--help", "--version"] {
+        let out = command(&[arg]).stdout(full()).output().expect("run");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{err}");
+        assert!(
+            err.starts_with("subreap: cannot write to stdout: "),
+            "{err}"
+        );
+        let mut both = command(&[arg]);
+        let status = both.stdout(full()).stderr(full()).status().expect("run");
+        assert_eq!(status.code(), Some(2));
+
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        drop(reader);
+        let out = command(&[arg]).stdout(writer).output().expect("run");
+        assert_eq!(out.status.code(), Some(0));
+        assert!(out.stderr.is_empty(), "{out:?}");
+    }
+}
+
+#[test]
 fn help_and_version_print_and_exit_0() {
     let out = command(&["--help"]).output().expect("run");
     assert_eq!(out.status.code(), Some(0));
